@@ -4,7 +4,8 @@ import { api } from "@/api";
 import { useChatStore } from "@/stores/useChatStore";
 import { useSessionsStore } from "@/stores/useSessionsStore";
 import { useDebugStore } from "@/stores/useDebugStore";
-import { settleTaskQueue } from "@/lib/taskQueue";
+import { createStreamBatcher } from "@/lib/streamBatcher";
+import { settleTaskQueue, type TaskOutcome } from "@/lib/taskQueue";
 import type {
   ChatTerminalEvent,
   DoneEvent,
@@ -37,19 +38,15 @@ export function useAgentStream() {
     };
 
     const debug = useDebugStore.getState().push;
+    const stream = createStreamBatcher<unknown>((lines) => {
+      debug("stream", ...lines);
+      ingest(activeRunId, lines);
+    });
 
-    const handleDone = (payload: DoneEvent) => {
-      const before = useChatStore.getState();
-      if (before.activeRunId !== activeRunId) return;
-      debug("done", payload);
-      finish(activeRunId, payload);
+    const settle = (outcome: TaskOutcome) => {
       const project = useChatStore.getState().project;
       void settleTaskQueue({
-        outcome: before.cancelRequested
-          ? "stopped"
-          : payload.isError
-            ? "failed"
-            : "completed",
+        outcome,
         persist: project
           ? () => useSessionsStore.getState().autosave(project)
           : undefined,
@@ -57,16 +54,27 @@ export function useAgentStream() {
         pause: (reason) => useChatStore.getState().pauseQueue(reason),
       });
     };
+    const handleDone = (payload: DoneEvent) => {
+      const before = useChatStore.getState();
+      if (before.activeRunId !== activeRunId) return;
+      stream.flush();
+      debug("done", payload);
+      finish(activeRunId, payload);
+      settle(
+        before.cancelRequested
+          ? "stopped"
+          : payload.isError
+            ? "failed"
+            : "completed",
+      );
+    };
     const handleError = (payload: ErrorEvent) => {
       const before = useChatStore.getState();
       if (before.activeRunId !== activeRunId) return;
+      stream.flush();
       debug("error", payload);
       fail(activeRunId, payload);
-      void settleTaskQueue({
-        outcome: before.cancelRequested ? "stopped" : "failed",
-        advance: () => useChatStore.getState().runNextQueued(),
-        pause: (reason) => useChatStore.getState().pauseQueue(reason),
-      });
+      settle(before.cancelRequested ? "stopped" : "failed");
     };
     const handleTerminal = (event: ChatTerminalEvent) => {
       if (event.kind === "done") handleDone(event.payload);
@@ -74,10 +82,9 @@ export function useAgentStream() {
     };
 
     const pending = [
-      listen<unknown>(`agent:stream:${activeRunId}`, (e) => {
-        debug("stream", e.payload);
-        ingest(activeRunId, e.payload);
-      }),
+      listen<unknown>(`agent:stream:${activeRunId}`, (e) =>
+        stream.push(e.payload),
+      ),
       listen<DoneEvent>(`agent:done:${activeRunId}`, (e) =>
         handleDone(e.payload),
       ),
@@ -121,6 +128,7 @@ export function useAgentStream() {
     return () => {
       cancelled = true;
       for (const u of unlisteners) u();
+      stream.flush();
     };
   }, [activeRunId]);
 }

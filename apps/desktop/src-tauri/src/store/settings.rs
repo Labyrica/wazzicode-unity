@@ -188,16 +188,14 @@ const FILE_NAME: &str = "settings.json";
 pub fn load(config_dir: &Path) -> AppResult<Settings> {
     let path = config_dir.join(FILE_NAME);
     if !path.exists() {
-        let mut s = Settings::default();
-        reconcile_runtime_defaults(&mut s);
+        let s = Settings::default();
         save(config_dir, &s)?;
         return Ok(s);
     }
     let bytes = std::fs::read(&path)?;
     match serde_json::from_slice::<Settings>(&bytes) {
         Ok(mut s) => {
-            let changed = migrate_legacy_defaults(&mut s);
-            if reconcile_runtime_defaults(&mut s) || changed {
+            if migrate_legacy_defaults(&mut s) {
                 save(config_dir, &s)?;
             }
             Ok(s)
@@ -207,12 +205,20 @@ pub fn load(config_dir: &Path) -> AppResult<Settings> {
             // never bricks startup.
             let backup = path.with_extension("json.corrupt");
             let _ = std::fs::rename(&path, &backup);
-            let mut s = Settings::default();
-            reconcile_runtime_defaults(&mut s);
+            let s = Settings::default();
             save(config_dir, &s)?;
             Ok(s)
         }
     }
+}
+
+/// Bring the app-managed model defaults in line with what the installed CLIs
+/// offer. Blocks: it runs both CLIs, and the first one looks up the user's PATH.
+pub fn follow_catalogs(config_dir: &Path, settings: &mut Settings) -> AppResult<()> {
+    if reconcile_runtime_defaults(settings) {
+        save(config_dir, settings)?;
+    }
+    Ok(())
 }
 
 fn migrate_legacy_defaults(settings: &mut Settings) -> bool {

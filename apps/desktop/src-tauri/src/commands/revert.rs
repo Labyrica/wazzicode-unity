@@ -51,11 +51,10 @@ pub async fn revert_last(project: String, state: State<'_, AppState>) -> AppResu
 
     let sha = checkpoint.sha.clone();
     let reset_project = project_path.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        crate::gitutil::reset_hard(&reset_project, &sha)?;
-        // Remove untracked files the AI created, but never the studio's own
+    tokio::task::spawn_blocking(move || {
+        // Removes untracked files the AI created, but never the studio's own
         // state dir (sessions, inbox, loop scratch, config).
-        crate::gitutil::clean(&reset_project, &[".unity-vibe/"])
+        crate::gitutil::revert_to(&reset_project, &sha, &[".unity-vibe/"])
     })
     .await
     .map_err(|e| AppError::Other(format!("revert task failed: {e}")))?

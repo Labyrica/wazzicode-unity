@@ -622,7 +622,7 @@ fn noop_askpass() -> Option<PathBuf> {
 /// Drop-in replacement for `Command::output()` at every spawn site that
 /// can't afford to hang (network git, credential helpers, package managers).
 /// stdout/stderr are drained on dedicated threads so a chatty child can't
-/// deadlock on a full pipe while we wait. On timeout the child is killed and
+/// deadlock on a full pipe while we wait. On timeout the child is stopped and
 /// reaped — no zombies — and the caller gets a clear error naming the binary.
 pub fn output_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output, AppError> {
     cmd.stdout(Stdio::piped());
@@ -645,26 +645,26 @@ pub fn output_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output
     let err_handle = std::thread::spawn(move || read_to_end_capped(stderr));
 
     let deadline = Instant::now() + timeout;
+    // Most of these commands take a few milliseconds, and callers chain them.
+    let mut pause = Duration::from_millis(1);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait(); // reap — no zombie
-                                          // Join the readers so their pipes close cleanly.
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
+                    // The readers are not joined: a process the child started
+                    // can hold the pipes open for as long as it runs.
+                    stop(&mut child);
                     return Err(AppError::Other(format!(
                         "{name} timed out after {}s and was stopped",
                         timeout.as_secs()
                     )));
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(25));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child);
                 return Err(AppError::Other(format!("waiting on {name} failed: {e}")));
             }
         }
@@ -677,6 +677,24 @@ pub fn output_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output
         stdout,
         stderr,
     })
+}
+
+/// Stop `child` and reap it. It gets a moment to clean up first: a git killed
+/// outright leaves its `index.lock`, and then every later git command in that
+/// repository fails, the user's own included.
+fn stop(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Drain a child pipe to EOF, keeping at most the first 4 MiB. Output past
@@ -904,6 +922,37 @@ mod tests {
             "child was not killed promptly"
         );
         assert!(res.unwrap_err().to_string().contains("timed out"));
+    }
+
+    #[test]
+    fn output_with_timeout_lets_the_child_clean_up() {
+        let lock = std::env::temp_dir().join(format!("proc-lock-{}", nanoid::nanoid!()));
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "trap ': > \"$0\"; exit 1' TERM; echo held > \"$0\"; sleep 5 & wait",
+        ]);
+        cmd.arg(&lock);
+        assert!(output_with_timeout(cmd, Duration::from_millis(500)).is_err());
+        let left = std::fs::read_to_string(&lock).unwrap_or_default();
+        std::fs::remove_file(&lock).ok();
+        assert_eq!(
+            left, "",
+            "the child was killed before it could release its lock"
+        );
+    }
+
+    #[test]
+    fn output_with_timeout_returns_while_a_grandchild_still_holds_the_pipes() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 6 & wait"]);
+        let start = Instant::now();
+        assert!(output_with_timeout(cmd, Duration::from_millis(200)).is_err());
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "waited {:?} for a process that is not ours",
+            start.elapsed()
+        );
     }
 
     #[test]

@@ -13,7 +13,8 @@
 //! project's own sessions dir.
 
 use crate::error::{AppError, AppResult};
-use serde::Serialize;
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// One row in the session rail — everything shown without loading the full chat.
@@ -26,6 +27,19 @@ pub struct SessionIndexEntry {
     pub updated_at: i64,
     pub total_cost_usd: f64,
     pub message_count: usize,
+}
+
+/// What the index needs of a session file. The messages are counted, not kept:
+/// they hold whole tool outputs, and every finished turn lists all sessions.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionHeader {
+    session_id: String,
+    title: Option<String>,
+    updated_at: Option<i64>,
+    total_cost_usd: Option<f64>,
+    #[serde(default)]
+    messages: Vec<IgnoredAny>,
 }
 
 /// Save (atomically overwrite) a session's full payload.
@@ -98,14 +112,18 @@ fn list_sessions_blocking(project: &str) -> AppResult<Vec<SessionIndexEntry>> {
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        let Ok(header) = serde_json::from_slice::<SessionHeader>(&bytes) else {
             // Skip a corrupt file rather than fail the whole listing.
             log::warn!("skipping unreadable session file: {}", path.display());
             continue;
         };
-        if let Some(index) = index_from_value(&value) {
-            out.push(index);
-        }
+        out.push(SessionIndexEntry {
+            session_id: header.session_id,
+            title: header.title.unwrap_or_else(|| "Untitled".into()),
+            updated_at: header.updated_at.unwrap_or(0),
+            total_cost_usd: header.total_cost_usd.unwrap_or(0.0),
+            message_count: header.messages.len(),
+        });
     }
     // Newest-first.
     out.sort_by_key(|item| std::cmp::Reverse(item.updated_at));
@@ -158,34 +176,6 @@ fn is_safe_session_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-}
-
-/// Pull the lightweight index fields off a full session payload. `None` when the
-/// payload has no usable `sessionId`.
-fn index_from_value(value: &serde_json::Value) -> Option<SessionIndexEntry> {
-    let session_id = value.get("sessionId")?.as_str()?.to_string();
-    let title = value
-        .get("title")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Untitled")
-        .to_string();
-    let updated_at = value.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0);
-    let total_cost_usd = value
-        .get("totalCostUsd")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
-    let message_count = value
-        .get("messages")
-        .and_then(|v| v.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
-    Some(SessionIndexEntry {
-        session_id,
-        title,
-        updated_at,
-        total_cost_usd,
-        message_count,
-    })
 }
 
 #[cfg(test)]

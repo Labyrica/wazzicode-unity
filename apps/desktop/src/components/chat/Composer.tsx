@@ -3,6 +3,7 @@ import { useChatStore } from "@/stores/useChatStore";
 import { useAttachmentsStore } from "@/stores/useAttachmentsStore";
 import { useLoopStore } from "@/stores/useLoopStore";
 import { useSettingsStore } from "@/stores/useSettingsStore";
+import { useToastStore } from "@/stores/useToastStore";
 import { useQuickActions } from "@/hooks/useQuickActions";
 import { useDictation } from "@/hooks/useDictation";
 import { useCliInstallActive } from "@/hooks/useOnboarding";
@@ -10,6 +11,7 @@ import { isLoopActive } from "@/types/loop";
 import { BACKENDS } from "@/types/settings";
 import type { AgentRunOptions } from "@/types/agent";
 import { runOptionsFromSettings } from "@/lib/agentOptions";
+import { attachErrorMessage } from "@/lib/errorMessages";
 import { runOptionsSummary } from "@/lib/modelCatalog";
 import { api } from "@/api";
 import AttachmentChip from "./AttachmentChip";
@@ -39,6 +41,7 @@ export default function Composer() {
   const removeAttachment = useAttachmentsStore((s) => s.remove);
   const addAttachments = useAttachmentsStore((s) => s.add);
   const clearAttachments = useAttachmentsStore((s) => s.clear);
+  const showToast = useToastStore((s) => s.show);
   const quickActions = useQuickActions(project);
   const settings = useSettingsStore((s) => s.settings);
   const sessionOptions = useChatStore((s) => s.session.runOptions);
@@ -178,9 +181,7 @@ export default function Composer() {
       .then((staged) => {
         if (staged.length) addAttachments(staged);
       })
-      .catch(() => {
-        // A read failure is non-fatal here.
-      });
+      .catch((e: unknown) => showToast(attachErrorMessage(String(e))));
   }
 
   return (

@@ -46,6 +46,8 @@ export function useDictation(onText: (text: string) => void): Dictation {
 
   const workerRef = useRef<Worker | null>(null);
   const recordingRef = useRef<Recording | null>(null);
+  // Bumped when a take is over, so a mic that opens late is closed right away.
+  const takeRef = useRef(0);
   const reqRef = useRef(0);
   // Keep the callback in a ref so the worker's message handler — installed once —
   // always calls the latest composer, not the one captured at mount.
@@ -67,9 +69,22 @@ export function useDictation(onText: (text: string) => void): Dictation {
     };
   }, []);
 
+  /** Close the mic, even one that is still opening, and keep nothing. */
+  const discardTake = useCallback(() => {
+    takeRef.current += 1;
+    recordingRef.current?.cancel();
+    recordingRef.current = null;
+  }, []);
+
   // Spin the worker up lazily, and tear it down with the composer.
   const worker = useCallback((): Worker => {
     if (!workerRef.current) {
+      // This can arrive mid-take, when the model turns out not to load.
+      const fail = (message: string) => {
+        discardTake();
+        setError(message);
+        setState("error");
+      };
       const w = new Worker(
         new URL("../lib/dictation/whisper.worker.ts", import.meta.url),
         { type: "module" },
@@ -80,26 +95,22 @@ export function useDictation(onText: (text: string) => void): Dictation {
           if (msg.text) onTextRef.current(msg.text);
           setState("idle");
         } else if (msg.type === "error") {
-          setError(friendly(msg.message));
-          setState("error");
+          fail(friendly(msg.message));
         }
       };
-      w.onerror = () => {
-        setError("Dictation failed to start.");
-        setState("error");
-      };
+      w.onerror = () => fail("Dictation failed to start.");
       workerRef.current = w;
     }
     return workerRef.current;
-  }, []);
+  }, [discardTake]);
 
   useEffect(() => {
     return () => {
-      recordingRef.current?.cancel();
+      discardTake();
       workerRef.current?.terminate();
       workerRef.current = null;
     };
-  }, []);
+  }, [discardTake]);
 
   const start = useCallback(() => {
     if (state !== "idle" && state !== "error") return;
@@ -108,11 +119,14 @@ export function useDictation(onText: (text: string) => void): Dictation {
     worker().postMessage({ type: "warmup", id: -1 } satisfies WorkerRequest);
 
     setState("recording");
+    const take = ++takeRef.current;
     void startRecording()
       .then((rec) => {
-        recordingRef.current = rec;
+        if (take === takeRef.current) recordingRef.current = rec;
+        else rec.cancel();
       })
       .catch((e: unknown) => {
+        if (take !== takeRef.current) return;
         setError(
           e instanceof MicUnavailableError
             ? "No microphone, or access was denied. Check your OS privacy settings."
@@ -123,6 +137,7 @@ export function useDictation(onText: (text: string) => void): Dictation {
   }, [state, worker]);
 
   const stop = useCallback(() => {
+    takeRef.current += 1;
     const rec = recordingRef.current;
     if (!rec) {
       // Stopped before the mic finished opening — just go back to idle.
@@ -146,11 +161,10 @@ export function useDictation(onText: (text: string) => void): Dictation {
   }, [worker]);
 
   const cancel = useCallback(() => {
-    recordingRef.current?.cancel();
-    recordingRef.current = null;
+    discardTake();
     setState("idle");
     setError(null);
-  }, []);
+  }, [discardTake]);
 
   return { state, error, start, stop, cancel };
 }

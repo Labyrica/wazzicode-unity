@@ -15,17 +15,28 @@
 // Claude line shapes handled (verified against Claude Code 2.1.198):
 //   {type:"system", subtype:"init", session_id, tools:[...], model}
 //   {type:"stream_event", event:{type:"content_block_delta",
-//        delta:{type:"text_delta", text}}}
+//        delta:{type:"text_delta", text}}}   (and text content_block_start)
 //   {type:"assistant", message:{content:[{type:"tool_use", id, name, input}]}}
 //   {type:"user", message:{content:[{type:"tool_result", tool_use_id,
 //        content, is_error}]}}
 //   {type:"result", subtype:"success", total_cost_usd, is_error, result}
+// Sub-agents (verified against Claude Code 2.1.358): their own lines carry
+// `parent_tool_use_id`, the id of the Agent call that started them, and these
+// report on the agent as a whole:
+//   {type:"system", subtype:"task_started", task_id, tool_use_id,
+//        subagent_type, is_backgrounded}
+//   {type:"system", subtype:"task_progress", tool_use_id, description,
+//        last_tool_name, usage:{tool_uses}}
+//   {type:"system", subtype:"task_updated", task_id, patch:{status,
+//        is_backgrounded}}
+//   {type:"system", subtype:"task_notification", tool_use_id, status, summary,
+//        usage:{tool_uses}}
 // Everything else (other system subtypes, rate_limit_event, message_start/stop,
-// content_block_start/stop, message_delta) is ignored.
+// content_block_stop, message_delta) is ignored.
 //
 // Codex line shapes live in `codexStream.ts`.
 
-import type { ToolActivity } from "@/types/chat";
+import type { SubAgent, ToolActivity } from "@/types/chat";
 import { isCodexEvent, reduceCodex } from "./codexStream";
 import { isOpenCodeEvent, reduceOpenCode } from "./opencodeStream";
 import { toolLabel } from "./toolLabels";
@@ -68,6 +79,8 @@ export function initialDraft(): StreamDraft {
 // Loosely-typed view of a stream line; we defensively read fields.
 type Raw = Record<string, any>;
 
+const MAX_REPORT_CHARS = 2000;
+
 /** Fold one raw stream line into the draft, returning a new draft. */
 export function reduceStream(draft: StreamDraft, raw: unknown): StreamDraft {
   if (!raw || typeof raw !== "object") return draft;
@@ -78,7 +91,7 @@ export function reduceStream(draft: StreamDraft, raw: unknown): StreamDraft {
 
   switch (v.type) {
     case "system":
-      return v.subtype === "init" ? applyInit(draft, v) : draft;
+      return v.subtype === "init" ? applyInit(draft, v) : applyAgentTask(draft, v);
     case "stream_event":
       return applyStreamEvent(draft, v);
     case "assistant":
@@ -104,8 +117,19 @@ function applyInit(draft: StreamDraft, v: Raw): StreamDraft {
 }
 
 function applyStreamEvent(draft: StreamDraft, v: Raw): StreamDraft {
+  // A sub-agent's prose is its report to the lead, never part of the answer.
+  if (v.parent_tool_use_id) return draft;
   const event = v.event as Raw | undefined;
   if (!event) return draft;
+  // The lead speaks between tool calls; each block is its own paragraph.
+  if (
+    event.type === "content_block_start" &&
+    event.content_block?.type === "text" &&
+    draft.text &&
+    !draft.text.endsWith("\n")
+  ) {
+    return { ...draft, text: `${draft.text}\n\n` };
+  }
   if (
     event.type === "content_block_delta" &&
     event.delta?.type === "text_delta" &&
@@ -119,6 +143,7 @@ function applyStreamEvent(draft: StreamDraft, v: Raw): StreamDraft {
 function applyAssistant(draft: StreamDraft, v: Raw): StreamDraft {
   const content = v.message?.content;
   if (!Array.isArray(content)) return draft;
+  const parentId = str(v.parent_tool_use_id);
 
   let activities = draft.activities;
   for (const block of content) {
@@ -133,6 +158,15 @@ function applyAssistant(draft: StreamDraft, v: Raw): StreamDraft {
       status: "running",
       input: block.input,
       startedAt: Date.now(),
+      ...(parentId ? { parentId } : {}),
+      ...(name === "Agent" || name === "Task"
+        ? {
+            agent: {
+              description: str(block.input?.description),
+              type: str(block.input?.subagent_type),
+            },
+          }
+        : {}),
     };
     activities = [...activities, activity];
   }
@@ -152,10 +186,21 @@ function applyUser(draft: StreamDraft, v: Raw): StreamDraft {
     const idx = activities.findIndex((a) => a.toolUseId === block.tool_use_id);
     if (idx === -1) continue;
     const activity = activities[idx];
+    if (activity.agent && !block.is_error) {
+      // A background agent only returns a launch receipt here; it works on
+      // until its task_notification.
+      const launched =
+        activity.agent.background ||
+        v.tool_use_result?.status === "async_launched";
+      // Its own report has already settled it.
+      if (launched || activity.status !== "running") continue;
+    }
     const resolved: ToolActivity = {
       ...activity,
       status: block.is_error ? "error" : "ok",
-      resultText: extractResultText(block.content),
+      resultText: activity.agent
+        ? extractReport(v.tool_use_result?.content ?? block.content)
+        : extractResultText(block.content),
       ...(isUnityDiagnosticActivity(activity.name)
         ? boundMcpResultText(extractRawResultText(block.content))
         : {}),
@@ -165,6 +210,80 @@ function applyUser(draft: StreamDraft, v: Raw): StreamDraft {
     changed = true;
   }
   return changed ? { ...draft, activities } : draft;
+}
+
+/** Fold a `task_*` line into the agent it reports on. */
+function applyAgentTask(draft: StreamDraft, v: Raw): StreamDraft {
+  const idx = draft.activities.findIndex((a) =>
+    v.tool_use_id
+      ? a.toolUseId === v.tool_use_id
+      : v.task_id !== undefined && a.agent?.taskId === v.task_id,
+  );
+  // Background shells report through the same lines; those aren't agents.
+  const activity = draft.activities[idx];
+  if (!activity?.agent) return draft;
+
+  let agent = activity.agent;
+  let outcome: unknown;
+  switch (v.subtype) {
+    case "task_started":
+      agent = {
+        ...agent,
+        taskId: str(v.task_id),
+        type: str(v.subagent_type) ?? agent.type,
+        background: v.is_backgrounded === true,
+      };
+      break;
+    case "task_progress":
+      agent = {
+        ...agent,
+        ...stepCountOf(v),
+        // The CLI has readable words for its own tools, not for MCP ones.
+        progress: str(v.last_tool_name)?.startsWith("mcp__")
+          ? toolLabel(v.last_tool_name)
+          : str(v.description),
+      };
+      break;
+    case "task_updated":
+      if (v.patch?.is_backgrounded === true) agent = { ...agent, background: true };
+      outcome = v.patch?.status;
+      break;
+    case "task_notification":
+      agent = { ...agent, ...stepCountOf(v) };
+      outcome = v.status;
+      break;
+    default:
+      return draft;
+  }
+
+  const updated: ToolActivity = { ...activity, agent };
+  const failed =
+    outcome === "failed" || outcome === "stopped" || outcome === "killed";
+  const ended = failed || outcome === "completed";
+  if (ended) {
+    updated.status = failed ? "error" : "ok";
+    updated.resultText = extractReport(v.summary) ?? activity.resultText;
+    updated.endedAt = activity.endedAt ?? Date.now();
+  }
+  return {
+    ...draft,
+    activities: draft.activities.map((a, i) => {
+      if (i === idx) return updated;
+      // An agent stopped mid-step never reports that step's result.
+      return ended && a.parentId === activity.toolUseId && a.status === "running"
+        ? { ...a, status: "error", endedAt: updated.endedAt }
+        : a;
+    }),
+  };
+}
+
+function stepCountOf(v: Raw): Pick<SubAgent, "stepCount"> {
+  const count = v.usage?.tool_uses;
+  return typeof count === "number" ? { stepCount: count } : {};
+}
+
+function str(value: unknown): string | undefined {
+  return typeof value === "string" && value ? value : undefined;
 }
 
 function applyResult(draft: StreamDraft, v: Raw): StreamDraft {
@@ -205,6 +324,15 @@ function extractResultText(content: unknown): string | undefined {
   const trimmed = text.replace(/\s+/g, " ").trim();
   if (!trimmed) return undefined;
   return trimmed.length > 200 ? trimmed.slice(0, 200) + "…" : trimmed;
+}
+
+/** An agent's report is read as prose, so it keeps its line breaks. */
+function extractReport(content: unknown): string | undefined {
+  const text = extractRawResultText(content)?.trim();
+  if (!text) return undefined;
+  return text.length > MAX_REPORT_CHARS
+    ? text.slice(0, MAX_REPORT_CHARS) + "…"
+    : text;
 }
 
 function extractRawResultText(content: unknown): string | undefined {

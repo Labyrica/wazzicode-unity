@@ -1,7 +1,7 @@
 //! Chat commands: spawn/cancel a headless agent run against a project.
 
 use crate::agent::flags::{build_args, FlagInput};
-use crate::agent::AgentRunOptions;
+use crate::agent::{subagents, AgentRunOptions};
 use crate::error::AppResult;
 use crate::state::AppState;
 use std::path::PathBuf;
@@ -49,31 +49,40 @@ pub async fn chat_send(
     .await
     .ok()
     .flatten();
-    if let Some(cp) = checkpoint {
+    if let Some(cp) = &checkpoint {
         state
             .checkpoints
             .lock()
             .await
             .insert(project_path.clone(), cp.clone());
-        // The webview shows the "Undo last change" button once the turn ends;
-        // it gates on `running`, so surfacing the checkpoint now is fine.
-        let _ = app.emit("checkpoint:ready", &cp);
+    } else {
+        // The previous turn's checkpoint would undo that turn as well.
+        state.checkpoints.lock().await.remove(&project_path);
     }
+    // Every turn sends this, `null` when there is no checkpoint, so the webview
+    // never keeps an old one. Its "Undo last change" button gates on `running`,
+    // so surfacing the checkpoint now is fine.
+    let _ = app.emit("checkpoint:ready", &checkpoint);
 
     let mcp_config = crate::mcpconfig::ensure_mcp_config(&app, &state.config_dir, &project_path)?;
     let mcp_entry = crate::mcpconfig::mcp_entry(&app, &project_path);
     let settings = state.settings.read().await.clone();
-    // Two standing blocks wrap the user's words, both applied after the checkpoint so the commit
+    // Three standing blocks wrap the user's words, all applied after the checkpoint so the commit
     // message stays their own text:
     //   - a header stating whether this project's generated map is usable *right now*, so the
     //     agent queries it instead of re-scanning the project (or refreshes it when it is stale);
-    //   - the user's house rules as the tail they used to retype by hand.
+    //   - the user's house rules as the tail they used to retype by hand;
+    //   - how to use sub-agents, when the backend has them.
     let prompt = match crate::commands::project_map::prompt_header(&project_path) {
         Some(header) => format!("{header}\n\n{prompt}"),
         None => prompt,
     };
     let prompt = settings.house_rules.apply(&prompt);
     let backend = options.backend;
+    let prompt = match subagents::lead_rules(backend) {
+        Some(rules) => format!("{prompt}\n\n{rules}"),
+        None => prompt,
+    };
     let args = build_args(
         backend,
         &settings,

@@ -37,7 +37,7 @@ export default function SessionRail() {
       return;
     }
     const ok = await open(proj, id);
-    if (!ok) showToast(busyCopy);
+    if (!ok) showToast("That chat couldn't be opened.");
   }
 
   function onNewChat() {

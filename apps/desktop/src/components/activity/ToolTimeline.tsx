@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useRef } from "react";
-import { useChatStore } from "@/stores/useChatStore";
+import { memo, useEffect, useMemo, useRef } from "react";
+import { groupActivities } from "@/lib/activityGroups";
+import { selectActivityMessages, useChatStore } from "@/stores/useChatStore";
 import type { ChatMessage, ToolActivity } from "@/types/chat";
+import AgentLane, { StepRow } from "./AgentLane";
 
 /** A turn's worth of activity: the prompt that triggered it + its tool calls. */
 interface TurnGroup {
@@ -14,7 +16,7 @@ interface TurnGroup {
  * to the newest entry unless the user has scrolled up to read history.
  */
 export default function ToolTimeline() {
-  const messages = useChatStore((s) => s.messages);
+  const messages = useChatStore(selectActivityMessages);
   const scrollRef = useRef<HTMLDivElement>(null);
   const pinnedRef = useRef(true);
 
@@ -51,7 +53,7 @@ export default function ToolTimeline() {
         ) : (
           <div className="space-y-4">
             {groups.map((g) => (
-              <TurnBlock key={g.id} group={g} />
+              <TurnBlock key={g.id} prompt={g.prompt} activities={g.activities} />
             ))}
           </div>
         )}
@@ -60,55 +62,31 @@ export default function ToolTimeline() {
   );
 }
 
-function TurnBlock({ group }: { group: TurnGroup }) {
-  if (group.activities.length === 0) return null;
+const TurnBlock = memo(function TurnBlock({
+  prompt,
+  activities,
+}: Pick<TurnGroup, "prompt" | "activities">) {
   return (
     <div className="animate-appear">
-      {group.prompt && (
-        <div className="mb-1.5 truncate text-[11px] text-fg-dim" title={group.prompt}>
-          {group.prompt}
+      {prompt && (
+        <div className="mb-1.5 truncate text-[11px] text-fg-dim" title={prompt}>
+          {prompt}
         </div>
       )}
       <ol className="space-y-0.5 border-l border-white/5 pl-3">
-        {group.activities.map((a) => (
-          <TimelineRow key={a.id} activity={a} />
-        ))}
+        {groupActivities(activities).map(({ activity, steps }) =>
+          steps ? (
+            <li key={activity.id} className="py-0.5">
+              <AgentLane activity={activity} steps={steps} />
+            </li>
+          ) : (
+            <StepRow key={activity.id} activity={activity} />
+          ),
+        )}
       </ol>
     </div>
   );
-}
-
-function TimelineRow({ activity }: { activity: ToolActivity }) {
-  return (
-    <li className="flex items-center gap-2 py-0.5 text-xs">
-      <StatusDot status={activity.status} />
-      <span className="min-w-0 flex-1 truncate text-fg-muted" title={activity.name}>
-        {activity.friendlyLabel}
-      </span>
-      <span className="shrink-0 tabular-nums text-[10px] text-fg-dim">
-        {formatDuration(activity)}
-      </span>
-    </li>
-  );
-}
-
-function StatusDot({ status }: { status: ToolActivity["status"] }) {
-  const cls =
-    status === "running"
-      ? "bg-accent animate-dot-pulse"
-      : status === "ok"
-        ? "bg-success"
-        : "bg-danger";
-  return <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${cls}`} />;
-}
-
-/** Human duration for a finished activity; empty while still running. */
-function formatDuration(a: ToolActivity): string {
-  if (a.status === "running" || !a.endedAt) return "";
-  const ms = a.endedAt - a.startedAt;
-  if (ms < 1000) return `${ms}ms`;
-  return `${(ms / 1000).toFixed(1)}s`;
-}
+});
 
 /** Pair each assistant turn with the user prompt immediately before it. */
 function buildGroups(messages: ChatMessage[]): TurnGroup[] {

@@ -21,7 +21,12 @@ interface LoopStoreState {
 
   /** Load any persisted loop state on startup / project switch. */
   hydrate: (project: string) => Promise<void>;
-  start: (project: string, goal: string, options: LoopOptions) => Promise<void>;
+  /** False when the run could not start; `error` then says why. */
+  start: (
+    project: string,
+    goal: string,
+    options: LoopOptions,
+  ) => Promise<boolean>;
   continueRun: (project: string, note: string) => Promise<void>;
   stop: () => Promise<void>;
   /** Park at the next step boundary. The turn in flight still finishes. */
@@ -53,18 +58,20 @@ export const useLoopStore = create<LoopStoreState>((set, get) => ({
   },
 
   start: async (project, goal, options) => {
-    if (get().starting) return;
+    if (get().starting) return false;
     set({ starting: true, error: null });
     try {
       await api.loopStart(project, goal, options);
       // The first `loop:update` (status "running") arrives via the event; no
       // need to set state here.
+      return true;
     } catch (e) {
       const raw = String(e);
       const friendly = raw.startsWith("busy")
         ? "Something is already running for this project."
         : friendlyError(raw, "Couldn't start Auto mode.", options.agent.backend);
       set({ error: friendly });
+      return false;
     } finally {
       set({ starting: false });
     }

@@ -16,7 +16,8 @@ vi.mock("@/api", () => ({
   },
 }));
 
-import { useChatStore } from "./useChatStore";
+import parallelAgents from "@/lib/fixtures/parallel-agents.json";
+import { selectActivityMessages, useChatStore } from "./useChatStore";
 import { useSettingsStore } from "./useSettingsStore";
 
 const settings: Settings = {
@@ -303,19 +304,21 @@ describe("chat run snapshots", () => {
 
   it("settles a tool that never returned when its run finishes", async () => {
     await useChatStore.getState().send("Verify the project");
-    useChatStore.getState().ingest("run-1", {
-      type: "assistant",
-      message: {
-        content: [
-          {
-            type: "tool_use",
-            id: "verify-1",
-            name: "mcp__unity-vibe-os__unity_verify",
-            input: {},
-          },
-        ],
+    useChatStore.getState().ingest("run-1", [
+      {
+        type: "assistant",
+        message: {
+          content: [
+            {
+              type: "tool_use",
+              id: "verify-1",
+              name: "mcp__unity-vibe-os__unity_verify",
+              input: {},
+            },
+          ],
+        },
       },
-    });
+    ]);
 
     useChatStore.getState().finish("run-1", {
       sessionId: "claude-session",
@@ -335,6 +338,107 @@ describe("chat run snapshots", () => {
       resultText: "The run ended before this tool returned.",
     });
     expect(activity?.endedAt).toBeTypeOf("number");
+  });
+
+  it("continues a conversation whose first turn was stopped", async () => {
+    await useChatStore.getState().send("Add a lamp");
+    const firstTool = parallelAgents.findIndex((line) => line.type === "assistant");
+    useChatStore.getState().ingest("run-1", parallelAgents.slice(0, firstTool));
+    useChatStore.getState().fail("run-1", { friendly: "Stopped.", raw: "" });
+    // Before the agent begins there may be nothing to resume, and that would fail.
+    expect(useChatStore.getState().session.sessionId).toBeNull();
+
+    await useChatStore.getState().send("Add a lamp");
+    useChatStore.getState().ingest("run-1", parallelAgents.slice(0, firstTool + 1));
+    const { sessionId } = useChatStore.getState().draft!;
+    useChatStore.getState().fail("run-1", { friendly: "Stopped.", raw: "" });
+    await useChatStore.getState().send("Make it red instead");
+
+    expect(sessionId).toBeTypeOf("string");
+    expect(mocks.chatSend).toHaveBeenLastCalledWith(
+      `/project-${projectNumber}`,
+      "Make it red instead",
+      sessionId,
+      expect.objectContaining({ backend: "claude" }),
+    );
+  });
+
+  it("settles a sub-agent and the step it was on when the run is stopped", async () => {
+    await useChatStore.getState().send("Look around");
+    const firstStep = parallelAgents.findIndex(
+      (line) => line.type === "assistant" && line.parent_tool_use_id,
+    );
+    useChatStore.getState().ingest("run-1", parallelAgents.slice(0, firstStep + 1));
+    const activities = () => useChatStore.getState().messages.at(-1)!.activities;
+    expect(activities().map((a) => a.status)).toEqual([
+      "running",
+      "running",
+      "running",
+    ]);
+
+    useChatStore.getState().fail("run-1", { friendly: "Stopped.", raw: "" });
+
+    expect(activities().map((a) => [a.status, a.resultText])).toEqual([
+      ["error", "The run ended before this agent finished."],
+      ["error", "The run ended before this agent finished."],
+      ["error", "The run ended before this tool returned."],
+    ]);
+  });
+});
+
+describe("stream batches", () => {
+  const reply = () => useChatStore.getState().messages.at(-1)!;
+  const textDelta = {
+    type: "stream_event",
+    event: {
+      type: "content_block_delta",
+      delta: { type: "text_delta", text: "Hello" },
+    },
+  };
+
+  beforeEach(async () => {
+    projectNumber += 1;
+    mocks.chatSend.mockReset().mockResolvedValue("run-1");
+    useChatStore.getState().setProject(`/project-${projectNumber}`);
+    await useChatStore.getState().send("Look around");
+  });
+
+  it("reads the same whether lines come one by one or together", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1000);
+    for (const line of parallelAgents) {
+      useChatStore.getState().ingest("run-1", [line]);
+    }
+    const { text, activities } = reply();
+    expect(activities).toHaveLength(4);
+
+    useChatStore.getState().reset();
+    await useChatStore.getState().send("Look around");
+    useChatStore.getState().ingest("run-1", parallelAgents);
+    expect(reply()).toMatchObject({ text, activities });
+    vi.restoreAllMocks();
+  });
+
+  it("leaves the conversation alone for lines that show nothing", () => {
+    const { messages } = useChatStore.getState();
+    useChatStore.getState().ingest("run-1", [
+      { type: "system", subtype: "init", session_id: "s1", tools: [] },
+      { type: "rate_limit_event" },
+    ]);
+    expect(useChatStore.getState().messages).toBe(messages);
+    expect(useChatStore.getState().draft?.sessionId).toBe("s1");
+  });
+
+  it("tells activity views about steps but not about prose", () => {
+    const view = () => selectActivityMessages(useChatStore.getState());
+    useChatStore.getState().ingest("run-1", [textDelta]);
+    const before = view();
+    useChatStore.getState().ingest("run-1", [textDelta]);
+    expect(reply().text).toBe("HelloHello");
+    expect(view()).toBe(before);
+
+    useChatStore.getState().ingest("run-1", parallelAgents.slice(0, 8));
+    expect(view()).not.toBe(before);
+    expect(view().at(-1)?.activities).toHaveLength(1);
   });
 });
 

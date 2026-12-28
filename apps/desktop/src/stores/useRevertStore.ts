@@ -14,7 +14,7 @@ interface RevertState {
   checkpoint: Checkpoint | null;
   reverting: boolean;
 
-  setCheckpoint: (cp: Checkpoint) => void;
+  setCheckpoint: (cp: Checkpoint | null) => void;
   clear: () => void;
   /** Roll back to the checkpoint. Returns the restored sha, or throws friendly. */
   revert: (project: string) => Promise<string>;

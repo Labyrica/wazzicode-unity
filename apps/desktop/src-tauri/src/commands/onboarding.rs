@@ -572,7 +572,7 @@ fn setup_blocking(
         Ok(true) => steps.push(SetupStep {
             id: "gitignore".into(),
             ok: true,
-            detail: "added .unity-vibe/inbox/ + loop/ + studio/".into(),
+            detail: "ignored generated Foundry state".into(),
         }),
         Ok(false) => steps.push(SetupStep {
             id: "gitignore".into(),
@@ -759,10 +759,13 @@ fn run_doctor_summary(
 /// is the current file content (or `None` if absent). Returns the new content
 /// when a change is needed, else `None`.
 pub fn patch_gitignore(existing: Option<&str>) -> Option<String> {
-    const ENTRIES: [&str; 3] = [
+    const ENTRIES: [&str; 6] = [
         ".unity-vibe/inbox/",
         ".unity-vibe/loop/",
         ".unity-vibe/studio/",
+        ".unity-vibe/write.lock*/",
+        ".unity-vibe/knowledge.lock*/",
+        ".unity-vibe/cache/",
     ];
     let current = existing.unwrap_or("");
     let present = |needle: &str| current.lines().any(|l| l.trim() == needle);
@@ -1032,6 +1035,9 @@ mod tests {
         assert!(out.contains(".unity-vibe/inbox/"));
         assert!(out.contains(".unity-vibe/loop/"));
         assert!(out.contains(".unity-vibe/studio/"));
+        assert!(out.contains(".unity-vibe/write.lock*/"));
+        assert!(out.contains(".unity-vibe/knowledge.lock*/"));
+        assert!(out.contains(".unity-vibe/cache/"));
     }
 
     #[test]

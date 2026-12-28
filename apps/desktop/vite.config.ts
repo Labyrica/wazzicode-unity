@@ -9,6 +9,10 @@ export default defineConfig(async () => ({
   plugins: [react()],
   resolve: {
     alias: { "@": path.resolve(__dirname, "src") },
+    // ONNX Runtime's own switch for apps that host its files themselves (see
+    // `scripts/fetch-whisper.mjs`). Without it, its WebGPU runtime, 24 MB that
+    // dictation never loads, lands in the build.
+    conditions: ["onnxruntime-web-use-extern-wasm"],
   },
   // Tauri wants a fixed port and its own error surface, not Vite's.
   clearScreen: false,

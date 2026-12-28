@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { api } from "@/api";
 import { useToastStore } from "@/stores/useToastStore";
 
 interface SelfHealReport {
@@ -24,8 +25,12 @@ export function useProjectSelfHeal() {
       if (repaired.length === 0) return;
       useToastStore.getState().show(`Brought this project up to date — ${repaired.join("; ")}.`);
     }).then((u) => {
-      if (cancelled) u();
-      else unlisten = u;
+      if (cancelled) {
+        u();
+        return;
+      }
+      unlisten = u;
+      void api.healCurrentProject().catch(() => undefined);
     });
     return () => {
       cancelled = true;

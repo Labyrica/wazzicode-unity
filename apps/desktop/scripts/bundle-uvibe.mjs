@@ -47,11 +47,11 @@ mkdirSync(resourcesDir, { recursive: true });
 // esbuild emits a CJS bundle. Two wrinkles handled here:
 //  1. dist/index.js only *exports* main() — it doesn't run it. We feed a tiny
 //     stdin entry that imports and invokes main(argv).
-//  2. The CLI uses `import.meta.url` (mcpConfig/installUnityPackage path walking).
+//  2. The CLI and the server use `import.meta.url` to find the package that
+//     `uvibe update` and the self-update install.
 //     import.meta isn't available in CJS, so we define it to a real file URL of
-//     the emitted bundle via the banner. Those path walks are dev-only fallbacks
-//     (the app passes explicit --source / writes its own mcp config), so pointing
-//     them at uvibe.cjs is harmless.
+//     the emitted bundle via the banner. The package has to stay beside uvibe.cjs:
+//     that is where the bundled CLI looks.
 await build({
   stdin: {
     contents: `import { main } from ${JSON.stringify(cliEntry)};\nmain(process.argv.slice(2));\n`,

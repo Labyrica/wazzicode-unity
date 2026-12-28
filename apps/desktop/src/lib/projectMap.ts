@@ -58,6 +58,55 @@ const PROJECT_MAP_RELATION_KIND_PRIORITY: Record<
   references: 3,
 };
 
+interface ProjectMapIndex {
+  byId: Map<string, KnowledgeEntity>;
+  /** Relations by the entity they end at and start from, in file order. */
+  inbound: Map<string, KnowledgeRelation[]>;
+  outbound: Map<string, KnowledgeRelation[]>;
+  /** Types shown under the type that contains them, not under their script. */
+  nestedTypeIds: Set<string>;
+  children: Map<string, KnowledgeEntity[]>;
+}
+
+const projectMapIndexes = new WeakMap<ProjectMapData, ProjectMapIndex>();
+
+/** Built once per loaded map: the tree asks for every visible row's children. */
+function projectMapIndex(data: ProjectMapData): ProjectMapIndex {
+  const cached = projectMapIndexes.get(data);
+  if (cached) return cached;
+
+  const byId = new Map(data.entities.map((entity) => [entity.id, entity]));
+  const index: ProjectMapIndex = {
+    byId,
+    inbound: new Map(),
+    outbound: new Map(),
+    nestedTypeIds: new Set(),
+    children: new Map(),
+  };
+  const append = (
+    lists: Map<string, KnowledgeRelation[]>,
+    id: string,
+    relation: KnowledgeRelation,
+  ) => {
+    const list = lists.get(id);
+    if (list) list.push(relation);
+    else lists.set(id, [relation]);
+  };
+  for (const relation of data.relations) {
+    append(index.inbound, relation.to, relation);
+    append(index.outbound, relation.from, relation);
+    if (
+      relation.kind === "contains" &&
+      byId.get(relation.from)?.kind === "type" &&
+      byId.get(relation.to)?.kind === "type"
+    ) {
+      index.nestedTypeIds.add(relation.to);
+    }
+  }
+  projectMapIndexes.set(data, index);
+  return index;
+}
+
 function compareProjectMapText(left: string, right: string): number {
   const normalizedLeft = left.toLowerCase();
   const normalizedRight = right.toLowerCase();
@@ -86,7 +135,7 @@ export function projectMapNeighborhood(
   selectedId: string,
   maxPerArm = 3,
 ): ProjectMapNeighborhood {
-  const byId = new Map(data.entities.map((entity) => [entity.id, entity]));
+  const { byId, inbound, outbound } = projectMapIndex(data);
   if (!byId.has(selectedId)) return emptyProjectMapNeighborhood();
 
   const grouped: Record<
@@ -118,15 +167,13 @@ export function projectMapNeighborhood(
     }
   };
 
-  for (const relation of data.relations) {
-    const isStructural =
-      relation.kind === "contains" || relation.kind === "declares";
-    if (relation.to === selectedId) {
-      add(isStructural ? "north" : "west", relation.from, relation);
-    }
-    if (relation.from === selectedId) {
-      add(isStructural ? "south" : "east", relation.to, relation);
-    }
+  const isStructural = ({ kind }: KnowledgeRelation) =>
+    kind === "contains" || kind === "declares";
+  for (const relation of inbound.get(selectedId) ?? []) {
+    add(isStructural(relation) ? "north" : "west", relation.from, relation);
+  }
+  for (const relation of outbound.get(selectedId) ?? []) {
+    add(isStructural(relation) ? "south" : "east", relation.to, relation);
   }
 
   const relationOrder = (left: KnowledgeRelation, right: KnowledgeRelation) =>
@@ -181,23 +228,19 @@ export function projectMapConnections(
   inbound: ProjectMapConnection[];
   outbound: ProjectMapConnection[];
 } {
-  const entities = new Map(data.entities.map((entity) => [entity.id, entity]));
-  const inbound: ProjectMapConnection[] = [];
-  const outbound: ProjectMapConnection[] = [];
-  for (const relation of data.relations) {
-    if (relation.to === entityId) {
-      inbound.push({
-        relation,
-        neighbor: entities.get(relation.from) ?? null,
-      });
-    }
-    if (relation.from === entityId) {
-      outbound.push({
-        relation,
-        neighbor: entities.get(relation.to) ?? null,
-      });
-    }
-  }
+  const index = projectMapIndex(data);
+  const inbound = (index.inbound.get(entityId) ?? []).map(
+    (relation): ProjectMapConnection => ({
+      relation,
+      neighbor: index.byId.get(relation.from) ?? null,
+    }),
+  );
+  const outbound = (index.outbound.get(entityId) ?? []).map(
+    (relation): ProjectMapConnection => ({
+      relation,
+      neighbor: index.byId.get(relation.to) ?? null,
+    }),
+  );
   const byName = (left: ProjectMapConnection, right: ProjectMapConnection) =>
     (left.neighbor?.name ?? left.relation.id).localeCompare(
       right.neighbor?.name ?? right.relation.id,
@@ -333,51 +376,41 @@ export function localProjectMapHits(
 export function projectMapChildren(
   data: ProjectMapData,
   entityId: string,
-): KnowledgeEntity[] {
-  const byId = new Map(data.entities.map((entity) => [entity.id, entity]));
-  const nestedTypeIds = new Set(
-    data.relations.flatMap((relation) => {
-      if (relation.kind !== "contains") return [];
-      const parent = byId.get(relation.from);
-      const child = byId.get(relation.to);
-      return parent?.kind === "type" && child?.kind === "type"
-        ? [child.id]
-        : [];
-    }),
-  );
+): readonly KnowledgeEntity[] {
+  const index = projectMapIndex(data);
+  const known = index.children.get(entityId);
+  if (known) return known;
+
   const children = new Map<string, KnowledgeEntity>();
-  for (const relation of data.relations) {
-    if (
-      relation.from !== entityId ||
-      (relation.kind !== "contains" && relation.kind !== "declares")
-    ) {
-      continue;
-    }
-    const child = byId.get(relation.to);
+  for (const relation of index.outbound.get(entityId) ?? []) {
+    if (relation.kind !== "contains" && relation.kind !== "declares") continue;
+    const child = index.byId.get(relation.to);
     if (
       child?.kind === "type" &&
       relation.kind === "declares" &&
-      nestedTypeIds.has(child.id)
+      index.nestedTypeIds.has(child.id)
     ) {
       continue;
     }
     if (child) children.set(child.id, child);
   }
 
-  return [...children.values()].sort(
+  const sorted = [...children.values()].sort(
     (left, right) =>
       PROJECT_MAP_STRUCTURE_KIND_PRIORITY[left.kind] -
         PROJECT_MAP_STRUCTURE_KIND_PRIORITY[right.kind] ||
       left.name.localeCompare(right.name) ||
       left.id.localeCompare(right.id),
   );
+  index.children.set(entityId, sorted);
+  return sorted;
 }
 
 export function projectMapBreadcrumbs(
   data: ProjectMapData,
   entityId: string,
 ): KnowledgeEntity[] {
-  const byId = new Map(data.entities.map((entity) => [entity.id, entity]));
+  const { byId, inbound } = projectMapIndex(data);
   const selected = byId.get(entityId);
   if (!selected) return [];
 
@@ -393,45 +426,37 @@ export function projectMapBreadcrumbs(
     if (relationKind === "contains" && parent.kind === "type") return 0;
     return relationKind === "declares" ? 1 : 2;
   };
-  const parents = new Map<string, Map<string, ParentCandidate>>();
-  for (const relation of data.relations) {
-    const child = byId.get(relation.to);
-    const parent = byId.get(relation.from);
-    if (
-      !child ||
-      !parent ||
-      (relation.kind !== "contains" && relation.kind !== "declares") ||
-      (child.kind !== "type" && relation.kind !== "contains")
-    ) {
-      continue;
-    }
-    const candidates = parents.get(child.id);
-    const candidate = { parent, relationKind: relation.kind };
-    const existing = candidates?.get(parent.id);
-    if (!candidates) {
-      parents.set(child.id, new Map([[parent.id, candidate]]));
-    } else if (
-      !existing ||
-      parentPriority(candidate) < parentPriority(existing)
-    ) {
-      candidates.set(parent.id, candidate);
-    }
-  }
-
   const compareParents = (left: ParentCandidate, right: ParentCandidate) =>
     parentPriority(left) - parentPriority(right) ||
     PROJECT_MAP_SCOPE_ORDER[left.parent.scope] -
       PROJECT_MAP_SCOPE_ORDER[right.parent.scope] ||
     left.parent.id.localeCompare(right.parent.id);
 
+  const parentsOf = (child: KnowledgeEntity): KnowledgeEntity[] => {
+    const candidates = new Map<string, ParentCandidate>();
+    for (const relation of inbound.get(child.id) ?? []) {
+      const parent = byId.get(relation.from);
+      if (
+        !parent ||
+        (relation.kind !== "contains" && relation.kind !== "declares") ||
+        (child.kind !== "type" && relation.kind !== "contains")
+      ) {
+        continue;
+      }
+      const candidate = { parent, relationKind: relation.kind };
+      const existing = candidates.get(parent.id);
+      if (!existing || parentPriority(candidate) < parentPriority(existing)) {
+        candidates.set(parent.id, candidate);
+      }
+    }
+    return [...candidates.values()].sort(compareParents).map(({ parent }) => parent);
+  };
+
   const lineage = [selected];
   const visited = new Set([selected.id]);
   let current = selected;
   while (current.kind !== "project") {
-    const parent = [...(parents.get(current.id)?.values() ?? [])]
-      .sort(compareParents)
-      .map((candidate) => candidate.parent)
-      .find((candidate) => !visited.has(candidate.id));
+    const parent = parentsOf(current).find(({ id }) => !visited.has(id));
     if (!parent) break;
     lineage.push(parent);
     visited.add(parent.id);

@@ -8,6 +8,7 @@ use crate::pairing::PairingManager;
 use crate::store::settings::Settings;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 
 /// Application state shared across Tauri commands.
@@ -15,7 +16,7 @@ use tokio::sync::{Mutex, RwLock};
 /// Held by Tauri as `tauri::State<AppState>`. Fields are async-locked so
 /// command handlers can read/write without blocking the runtime.
 pub struct AppState {
-    pub settings: RwLock<Settings>,
+    pub settings: Arc<RwLock<Settings>>,
     pub config_dir: PathBuf,
     /// Headless agent runs (one active per project). Cheap to clone.
     pub sessions: SessionManager,
@@ -38,7 +39,7 @@ impl AppState {
     pub fn new(config_dir: PathBuf, settings: Settings) -> Self {
         crate::mcpconfig::set_pyrite_prefs(&settings);
         Self {
-            settings: RwLock::new(settings),
+            settings: Arc::new(RwLock::new(settings)),
             config_dir,
             sessions: SessionManager::default(),
             executions: ProjectExecutions::default(),

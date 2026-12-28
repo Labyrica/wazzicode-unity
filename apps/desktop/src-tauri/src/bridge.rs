@@ -1,9 +1,8 @@
 //! Unity bridge status poller.
 //!
 //! The webview can't run the Node bridge client, so this replicates just the
-//! slice needed for a status pill: discovery-file read + `system.health` +
-//! project-identity check, plus `compile.status` / `playmode.status` for the
-//! compiling/playing indicators.
+//! slice needed for a status pill: discovery-file read + `GET /health` +
+//! project-identity check.
 //!
 //! Protocol source of truth (keep in sync):
 //!   - packages/bridge-client/src/httpClient.ts  (discovery, identity guard,
@@ -28,6 +27,8 @@ const DEFAULT_HOST: &str = "127.0.0.1";
 const PROTOCOL_VERSION: &str = "1.0";
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(1500);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Same limit as EDITOR_STALL_THRESHOLD_MS in packages/core/src/version.ts.
+const STALLED_AFTER_MS: f64 = 5_000.0;
 
 /// Connection state surfaced to the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -117,7 +118,25 @@ async fn run_loop(app: AppHandle, project: PathBuf) {
     }
 }
 
+/// What the status pill needs from the bridge's `GET /health`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Health {
+    #[serde(default)]
+    project_path: Option<String>,
+    #[serde(default)]
+    is_compiling: bool,
+    #[serde(default)]
+    is_playing: bool,
+    /// Milliseconds since Unity's main loop last ran.
+    #[serde(default)]
+    editor_tick_age_ms: f64,
+}
+
 /// One poll cycle. Public so a future one-shot command / test can reuse it.
+///
+/// `GET /health` is answered off Unity's main thread. An RPC would run on it,
+/// and wake and repaint an Editor in the background on every poll.
 pub async fn poll_once(project: &Path, client: &reqwest::Client) -> StatusUpdate {
     let name = project_name(project);
 
@@ -132,38 +151,45 @@ pub async fn poll_once(project: &Path, client: &reqwest::Client) -> StatusUpdate
         };
     };
     let host = disco.host.unwrap_or_else(|| DEFAULT_HOST.into());
-    let url = format!("http://{host}:{}/rpc", disco.port);
+    let url = format!("http://{host}:{}/health", disco.port);
+    let health = match client.get(&url).send().await {
+        Ok(resp) if resp.status().is_success() => resp.json::<Health>().await.ok(),
+        _ => None,
+    };
 
-    match rpc(client, &url, "system.health").await {
-        RpcOutcome::Ok(value) => {
-            // Identity guard: the Editor that answered must be *this* project.
-            if let Some(meta_path) = value
-                .get("meta")
-                .and_then(|m| m.get("projectPath"))
-                .and_then(|v| v.as_str())
-            {
-                if !same_path(meta_path, project) {
-                    return StatusUpdate {
-                        state: BridgeState::IdentityMismatch,
-                        compiling: false,
-                        play_mode: false,
-                        friendly: "A different Unity project is open".into(),
-                    };
-                }
-            }
-            // Connected — fill the secondary indicators, tolerating errors.
-            let compiling = rpc_bool(client, &url, "compile.status", "isCompiling").await;
-            let play_mode = rpc_bool(client, &url, "playmode.status", "isPlaying").await;
-            StatusUpdate {
-                state: BridgeState::Connected,
-                compiling,
-                play_mode,
-                friendly: "Unity connected".into(),
-            }
+    // Identity guard: the Editor that answered must be *this* project.
+    let other_project = health
+        .as_ref()
+        .and_then(|health| health.project_path.as_deref())
+        .is_some_and(|path| !same_path(path, project));
+    if other_project {
+        return StatusUpdate {
+            state: BridgeState::IdentityMismatch,
+            compiling: false,
+            play_mode: false,
+            friendly: "A different Unity project is open".into(),
+        };
+    }
+    let ticking = match &health {
+        Some(health) if health.editor_tick_age_ms <= STALLED_AFTER_MS => true,
+        // The main loop is blocked, or asleep because Unity is in the
+        // background. A call tells them apart: it wakes a sleeping one.
+        Some(_) => {
+            let call = call(project, "system.health", serde_json::json!({}));
+            matches!(tokio::time::timeout(REQUEST_TIMEOUT, call).await, Ok(Ok(_)))
         }
-        // Discovery file present but socket down / erroring → almost always a
+        None => false,
+    };
+    match health.filter(|_| ticking) {
+        Some(health) => StatusUpdate {
+            state: BridgeState::Connected,
+            compiling: health.is_compiling,
+            play_mode: health.is_playing,
+            friendly: "Unity connected".into(),
+        },
+        // Discovery file present but Unity doesn't answer → almost always a
         // script-domain reload (post-compile or entering play). Recoverable.
-        RpcOutcome::Refused | RpcOutcome::ErrResponse => StatusUpdate {
+        None => StatusUpdate {
             state: BridgeState::Reloading,
             compiling: true,
             play_mode: false,
@@ -254,51 +280,6 @@ fn ensure_response_project(response: &serde_json::Value, project: &Path) -> AppR
     )))
 }
 
-enum RpcOutcome {
-    /// HTTP 2xx and `ok:true`; carries the parsed response.
-    Ok(serde_json::Value),
-    /// HTTP non-2xx or `ok:false` or unparseable body.
-    ErrResponse,
-    /// Connection refused / timed out.
-    Refused,
-}
-
-async fn rpc(client: &reqwest::Client, url: &str, method: &str) -> RpcOutcome {
-    let body = serde_json::json!({
-        "id": "studio",
-        "version": PROTOCOL_VERSION,
-        "method": method,
-        "params": {}
-    });
-    match client.post(url).json(&body).send().await {
-        Ok(resp) => {
-            if !resp.status().is_success() {
-                return RpcOutcome::ErrResponse;
-            }
-            match resp.json::<serde_json::Value>().await {
-                Ok(v) if v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) => {
-                    RpcOutcome::Ok(v)
-                }
-                _ => RpcOutcome::ErrResponse,
-            }
-        }
-        Err(_) => RpcOutcome::Refused,
-    }
-}
-
-/// Call a status method and read a boolean out of `result.<key>`, defaulting to
-/// false on any error (these indicators are best-effort).
-async fn rpc_bool(client: &reqwest::Client, url: &str, method: &str, key: &str) -> bool {
-    match rpc(client, url, method).await {
-        RpcOutcome::Ok(v) => v
-            .get("result")
-            .and_then(|r| r.get(key))
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false),
-        _ => false,
-    }
-}
-
 fn read_discovery(project: &Path) -> Option<Discovery> {
     let raw = std::fs::read_to_string(project.join(DISCOVERY_REL)).ok()?;
     let d: Discovery = serde_json::from_str(&raw).ok()?;
@@ -334,6 +315,86 @@ mod tests {
             Path::new("C:/Users/x/Game")
         ));
         assert!(!same_path("/Users/x/Other", Path::new("/Users/x/Game")));
+    }
+
+    /// Polls a bridge that gives these answers, one per request, and is then
+    /// gone. Returns the update together with the requests it received.
+    async fn poll_against(answers: Vec<serde_json::Value>) -> (StatusUpdate, Vec<String>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let project = std::env::temp_dir().join(format!("uvibe-poll-{}", nanoid::nanoid!(8)));
+        let discovery = project.join(DISCOVERY_REL);
+        std::fs::create_dir_all(discovery.parent().unwrap()).unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::fs::write(&discovery, format!("{{\"port\":{port}}}")).unwrap();
+        let mut answers = answers;
+        for answer in &mut answers {
+            if answer["projectPath"].is_null() {
+                answer["projectPath"] = serde_json::json!(project);
+            }
+        }
+        let bridge = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for answer in answers {
+                let mut stream = BufReader::new(server.accept().unwrap().0);
+                let mut head = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    head.push(line.trim().to_ascii_lowercase());
+                }
+                let length = head
+                    .iter()
+                    .find_map(|line| line.strip_prefix("content-length: ")?.parse().ok())
+                    .unwrap_or(0);
+                stream.read_exact(&mut vec![0; length]).unwrap();
+                let body = answer.to_string();
+                write!(
+                    stream.get_mut(),
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                requests.push(head[0].trim_end_matches(" http/1.1").to_string());
+            }
+            requests
+        });
+        let update = poll_once(&project, &reqwest::Client::new()).await;
+        std::fs::remove_dir_all(&project).ok();
+        (update, bridge.join().unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_poll_leaves_the_main_thread_alone_while_unity_ticks() {
+        let (update, requests) = poll_against(vec![serde_json::json!({
+            "status": "ok", "isCompiling": true, "isPlaying": true, "editorTickAgeMs": 900
+        })])
+        .await;
+        assert_eq!(requests, ["get /health"]);
+        assert_eq!(update.state, BridgeState::Connected);
+        assert!(update.compiling && update.play_mode);
+
+        let (other, _) = poll_against(vec![serde_json::json!({
+            "projectPath": "/Users/x/Other", "editorTickAgeMs": 0
+        })])
+        .await;
+        assert_eq!(other.state, BridgeState::IdentityMismatch);
+    }
+
+    #[tokio::test]
+    async fn a_main_loop_that_stands_still_is_asleep_if_a_call_wakes_it() {
+        let stale = serde_json::json!({ "isPlaying": true, "editorTickAgeMs": 9_000 });
+
+        let (asleep, requests) =
+            poll_against(vec![stale.clone(), serde_json::json!({ "ok": true })]).await;
+        assert_eq!(requests, ["get /health", "post /rpc"]);
+        assert_eq!(asleep.state, BridgeState::Connected);
+
+        let (blocked, _) = poll_against(vec![stale]).await;
+        assert_eq!(blocked.state, BridgeState::Reloading);
     }
 
     #[test]

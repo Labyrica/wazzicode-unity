@@ -99,6 +99,17 @@ pub async fn set_current_project(
     Ok(settings.clone())
 }
 
+/// The project restored at launch was not picked, so nothing has brought it up to date yet.
+/// The webview asks for this once it listens for `project:self-heal`.
+#[tauri::command]
+pub async fn heal_current_project(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
+    let project = state.settings.read().await.current_project.clone();
+    if let Some(project) = project.filter(|path| inspect_project(path.clone()).ok) {
+        spawn_project_self_heal(app, project);
+    }
+    Ok(())
+}
+
 /// Make the selected project usable by app-managed agent runs.
 ///
 /// A project that has never been set up gets the app-ready defaults written for
@@ -330,6 +341,15 @@ fn spawn_project_self_heal(app: AppHandle, project: String) {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout.trim()) else {
             return;
         };
+        if let Some(package) = value
+            .pointer("/projects/0/package")
+            .filter(|package| package["action"] == "failed")
+        {
+            log::warn!(
+                "project self-heal left the old Unity package: {}",
+                package["detail"]
+            );
+        }
         let repaired = summarize_self_heal(&value);
         if repaired.is_empty() {
             return;

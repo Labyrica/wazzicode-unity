@@ -35,7 +35,7 @@
 pub mod reflect;
 
 use crate::agent::flags::{build_args, FlagInput};
-use crate::agent::{spawn_streaming, AgentRunOptions, Backend, ChildHandle, ExitInfo};
+use crate::agent::{spawn_streaming, subagents, AgentRunOptions, Backend, ChildHandle, ExitInfo};
 use crate::error::{AppError, AppResult};
 use crate::mcpconfig::McpEntry;
 use crate::store::settings::Settings;
@@ -561,6 +561,14 @@ impl Driver {
             // ---- Builder turn ----
             let run_id = format!("loop:{}:{}:builder", self.shared.loop_id, i);
             self.set_current_run(Some(run_id.clone())).await;
+            let rules = [
+                self.settings.house_rules.block(),
+                subagents::lead_rules(self.backend()).map(str::to_string),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n\n");
             let prompt = builder_prompt(
                 i,
                 &self.goal,
@@ -569,7 +577,7 @@ impl Driver {
                 qa_feedback.as_deref(),
                 &user_feedback,
                 self.options.continuation_context.as_deref(),
-                self.settings.house_rules.block().as_deref(),
+                Some(rules.as_str()).filter(|rules| !rules.is_empty()),
             );
             user_feedback.clear();
             let args = self.turn_args(builder_session.as_deref(), 60);
@@ -759,9 +767,16 @@ impl Driver {
             &self.shared.project,
             args,
             prompt,
-        ) {
+        )
+        .await
+        {
             Ok((handle, join)) => {
-                *self.shared.child.lock().await = Some(handle);
+                *self.shared.child.lock().await = Some(handle.clone());
+                // A Stop pressed while the agent was starting had no child to
+                // cancel yet.
+                if self.stopped() {
+                    handle.cancel().await;
+                }
                 let joined = join.await;
                 *self.shared.child.lock().await = None;
                 let info = joined.map_err(|error| format!("agent stream task failed: {error}"))?;
@@ -913,7 +928,8 @@ impl Driver {
     }
 }
 
-fn turn_failure(backend: Backend, info: &ExitInfo) -> Option<String> {
+/// Why a finished run has no usable answer, or `None` when it has one.
+pub(crate) fn turn_failure(backend: Backend, info: &ExitInfo) -> Option<String> {
     if info.cancelled {
         return Some("The task was cancelled.".into());
     }
@@ -1002,8 +1018,8 @@ fn load_latest_state(project: &Path) -> Option<LoopState> {
 
 /// `git add -A && git commit -m … && git rev-parse --short HEAD` for `project`,
 /// via the shared [`crate::gitutil`] helpers. `Ok(None)` = benign no-op (nothing
-/// to commit); `Err` = git unavailable / not a repo (surfaced once as a
-/// warning). Never pushes.
+/// to commit); `Err` = git unavailable / not a repo / commit refused (surfaced
+/// once as a warning). Never pushes.
 fn git_commit(
     project: &Path,
     loop8: &str,
@@ -1018,8 +1034,7 @@ fn git_commit(
         i,
         trim_summary(summary, 72)
     );
-    // "nothing to commit" (clean tree) and any other commit no-op are non-fatal
-    // — just no checkpoint this iteration.
+    // Nothing to commit just means no checkpoint this iteration.
     if !crate::gitutil::commit(project, &msg)? {
         return Ok(None);
     }

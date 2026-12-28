@@ -62,11 +62,26 @@ pub fn add_all(project: &Path) -> Result<(), String> {
 }
 
 /// `git commit -m <message>`. `Ok(true)` when a commit was created, `Ok(false)`
-/// when there was nothing to commit (clean tree) or the commit otherwise
-/// no-op'd — both benign. Never errors on a clean tree.
+/// when there was nothing to commit (clean tree). `Err` when git refused to
+/// commit what is staged: a hook, a missing identity, a failed signature.
 pub fn commit(project: &Path, message: &str) -> Result<bool, String> {
     let out = run(project, &["commit", "-m", message])?;
-    Ok(out.status.success())
+    if out.status.success() {
+        return Ok(true);
+    }
+    // Both cases exit with 1; only a refusal leaves something staged.
+    if run(project, &["diff", "--cached", "--quiet"])?
+        .status
+        .success()
+    {
+        return Ok(false);
+    }
+    let reason = stderr_of(&out);
+    Err(if reason.is_empty() {
+        "git refused to commit".into()
+    } else {
+        reason
+    })
 }
 
 /// `git rev-parse --short HEAD`. `Ok(None)` when there is no HEAD yet (empty
@@ -107,17 +122,33 @@ pub fn clean(project: &Path, excludes: &[&str]) -> Result<(), String> {
     }
 }
 
+/// Take `project` back to checkpoint `sha`: `reset --hard`, then [`clean`].
+/// Refused once there are later commits (auto mode's steps, the user's own),
+/// because the reset would drop those from the branch too.
+pub fn revert_to(project: &Path, sha: &str, excludes: &[&str]) -> Result<(), String> {
+    let head = run(project, &["rev-parse", "HEAD"])?;
+    if !String::from_utf8_lossy(&head.stdout)
+        .trim()
+        .starts_with(sha)
+    {
+        return Err(
+            "There are newer commits than that change, and undoing it would drop them too. \
+             Ask for it in the chat instead."
+                .into(),
+        );
+    }
+    reset_hard(project, sha)?;
+    clean(project, excludes)
+}
+
 /// `git add -A && git commit -m "<message>"`, returning the short sha to
-/// checkpoint back to. Composes [`add_all`] + [`commit`] + [`head_short`] with
-/// the loop's semantics: an `add` failure (not a repo) is an `Err`; a commit
-/// that no-ops (nothing to commit) is fine — the returned sha is then just the
-/// current HEAD. `Ok(None)` only when there is no HEAD at all.
+/// checkpoint back to. An `add` failure (not a repo) or a refused commit is an
+/// `Err`: going back to HEAD would then delete the pending work. With nothing to
+/// commit the sha is just the current HEAD. `Ok(None)` only when there is no
+/// HEAD at all.
 pub fn commit_and_head(project: &Path, message: &str) -> Result<Option<String>, String> {
     add_all(project)?;
-    if !commit(project, message)? {
-        // Nothing to commit (or a benign commit failure) — fall through to the
-        // current HEAD sha so callers still get a checkpoint to revert to.
-    }
+    commit(project, message)?;
     head_short(project)
 }
 
@@ -251,10 +282,7 @@ mod tests {
         std::fs::create_dir_all(dir.join(".unity-vibe").join("studio")).unwrap();
         std::fs::write(dir.join(".unity-vibe").join("studio").join("s.json"), b"{}").unwrap();
 
-        // Revert: reset --hard to the checkpoint + clean untracked (keep
-        // .unity-vibe/).
-        reset_hard(&dir, &cp.sha).unwrap();
-        clean(&dir, &[".unity-vibe/"]).unwrap();
+        revert_to(&dir, &cp.sha, &[".unity-vibe/"]).unwrap();
 
         // Tracked edit rolled back, AI-created file removed, studio state kept.
         assert_eq!(
@@ -272,6 +300,43 @@ mod tests {
                 .exists(),
             "studio state dir must survive revert"
         );
+
+        // An auto-mode step or the user commits on top: that work must stay.
+        std::fs::write(dir.join("keep.txt"), b"committed later").unwrap();
+        add_all(&dir).unwrap();
+        assert!(commit(&dir, "vibe-loop step").unwrap());
+        assert!(revert_to(&dir, &cp.sha, &[]).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("keep.txt")).unwrap(),
+            "committed later"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_commit_is_not_a_checkpoint() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp();
+        init_repo(&dir);
+        std::fs::write(dir.join("a.txt"), b"one").unwrap();
+        add_all(&dir).unwrap();
+        commit(&dir, "initial").unwrap();
+        let hook = dir.join(".git").join("hooks").join("pre-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\necho 'lint failed' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // The user's own unsaved-to-git work: undoing to HEAD would delete it.
+        std::fs::write(dir.join("a.txt"), b"two").unwrap();
+        assert!(make_checkpoint(&dir, "edit").is_none());
+        assert_eq!(commit(&dir, "edit"), Err("lint failed".into()));
+
+        // With nothing pending the hook has nothing to refuse.
+        reset_hard(&dir, "HEAD").unwrap();
+        assert_eq!(commit(&dir, "edit"), Ok(false));
+        assert!(make_checkpoint(&dir, "edit").is_some());
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -1,12 +1,14 @@
-import { useState } from "react";
-import type { ChatMessage } from "@/types/chat";
+import { memo, useState } from "react";
+import type { ChatMessage, ToolActivity } from "@/types/chat";
+import AgentLane from "@/components/activity/AgentLane";
 import CopyButton from "./CopyButton";
+import { groupActivities } from "@/lib/activityGroups";
 import { formatTokens } from "@/lib/formatTokens";
 import ToolActivityChip from "./ToolActivityChip";
 import AttachmentChip from "./AttachmentChip";
 
 /** One chat turn: user (right, tinted block) or assistant (left, plain text). */
-export default function MessageBubble({ message }: { message: ChatMessage }) {
+function MessageBubble({ message }: { message: ChatMessage }) {
   if (message.role === "system") {
     return (
       <div className="flex justify-center">
@@ -46,11 +48,7 @@ export default function MessageBubble({ message }: { message: ChatMessage }) {
     <div className="group flex justify-start">
       <div className="w-full max-w-[65ch] space-y-2">
         {message.activities.length > 0 && (
-          <div className="flex flex-wrap gap-1.5">
-            {message.activities.map((a) => (
-              <ToolActivityChip key={a.id} activity={a} />
-            ))}
-          </div>
+          <TurnActivity activities={message.activities} />
         )}
 
         {message.text && (
@@ -92,6 +90,27 @@ export default function MessageBubble({ message }: { message: ChatMessage }) {
     </div>
   );
 }
+
+export default memo(MessageBubble);
+
+/** Memoized on its own: the answer below it grows far more often than this. */
+const TurnActivity = memo(function TurnActivity({
+  activities,
+}: {
+  activities: ToolActivity[];
+}) {
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {groupActivities(activities).map(({ activity, steps }) =>
+        steps ? (
+          <AgentLane key={activity.id} activity={activity} steps={steps} />
+        ) : (
+          <ToolActivityChip key={activity.id} activity={activity} />
+        ),
+      )}
+    </div>
+  );
+});
 
 /** Soft-red error notice with an optional raw "Details" disclosure. */
 function ErrorBanner({ text, detail }: { text: string; detail?: string }) {

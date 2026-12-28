@@ -2,7 +2,9 @@ import { useEffect, useState, type RefObject } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { api } from "@/api";
+import { attachErrorMessage } from "@/lib/errorMessages";
 import { useAttachmentsStore } from "@/stores/useAttachmentsStore";
+import { useToastStore } from "@/stores/useToastStore";
 
 /**
  * OS file drag-and-drop over the chat column.
@@ -21,6 +23,7 @@ export function useResourceDnd(
 ): boolean {
   const [dragActive, setDragActive] = useState(false);
   const add = useAttachmentsStore((s) => s.add);
+  const showToast = useToastStore((s) => s.show);
 
   useEffect(() => {
     let unlisten: UnlistenFn | undefined;
@@ -49,9 +52,7 @@ export function useResourceDnd(
             void api
               .stagePaths(project, p.paths)
               .then((staged) => add(staged))
-              .catch(() => {
-                // Staging failed (missing file / over cap); surfaced elsewhere.
-              });
+              .catch((e: unknown) => showToast(attachErrorMessage(String(e))));
           }
         } else if (p.type === "over" || p.type === "enter") {
           setDragActive(!!project && inside(p.position));
@@ -68,7 +69,7 @@ export function useResourceDnd(
       disposed = true;
       unlisten?.();
     };
-  }, [project, regionRef, add]);
+  }, [project, regionRef, add, showToast]);
 
   return dragActive;
 }

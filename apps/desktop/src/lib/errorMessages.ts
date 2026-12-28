@@ -15,8 +15,8 @@ const CLI_MISSING = [
   "enoent",
   "no such file",
   "program not found",
-  "os error 2",
-  "os error 3",
+  "os error 2)",
+  "os error 3)",
 ];
 
 export function mapErrorMessage(
@@ -27,9 +27,8 @@ export function mapErrorMessage(
   const text = raw.toLowerCase();
 
   if (text.includes("unity_not_connected")) {
-    // The status bar carries an Open Unity button, and the agent can start the Editor itself —
-            // so this says what is wrong, not "go and do it yourself".
-    return "Unity isn't running. Start it from the status bar, or just ask me to open it.";
+    // The agent can start the Editor too, so this is never just "go and do it yourself".
+    return "Unity isn't running. Open this project in Unity, or just ask me to open it.";
   }
   if (text.includes("unity_reloading")) {
     return "Unity is busy recompiling. Give it a moment and try again.";
@@ -63,6 +62,11 @@ export function friendlyError(
   backend?: AgentBackend,
 ): string {
   return mapErrorMessage(raw, backend ?? currentBackend()) ?? fallback;
+}
+
+/** Rust words these for people already, only with the file's full path. */
+export function attachErrorMessage(raw: string): string {
+  return `Nothing was attached: ${raw.replace(/"[^"]*[\\/]/, '"')}`;
 }
 
 export function screenshotErrorMessage(

@@ -99,7 +99,7 @@ interface ChatState {
   loadSession: (payload: SessionPayload) => void;
 
   // Called by useAgentStream — not part of the public UI surface.
-  ingest: (runId: string, raw: unknown) => void;
+  ingest: (runId: string, lines: unknown[]) => void;
   finish: (runId: string, done: DoneEvent) => void;
   fail: (runId: string, err: ErrorEvent) => void;
 }
@@ -392,12 +392,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
-  ingest: (runId, raw) =>
+  ingest: (runId, lines) =>
     set((state) => {
-      if (runId !== state.activeRunId || !state.draft || !state.assistantId) {
+      const before = state.draft;
+      if (runId !== state.activeRunId || !before || !state.assistantId) {
         return {};
       }
-      const draft = reduceStream(state.draft, raw);
+      const draft = lines.reduce<StreamDraft>(
+        (current, line) => reduceStream(current, line),
+        before,
+      );
+      if (draft.text === before.text && draft.activities === before.activities) {
+        return { draft };
+      }
       const messages = state.messages.map((m) =>
         m.id === state.assistantId
           ? { ...m, text: draft.text, activities: draft.activities }
@@ -471,10 +478,22 @@ export const useChatStore = create<ChatState>((set, get) => ({
         cancelRequested: false,
         assistantId: null,
         draft: null,
-        session: { ...state.session, activeRunId: null },
+        session: {
+          ...state.session,
+          // Only a finished turn reports its session id. A first turn that was
+          // stopped is resumable too, once the agent has started to answer.
+          sessionId:
+            state.session.sessionId ??
+            (begun(state.draft) ? (state.draft?.sessionId ?? null) : null),
+          activeRunId: null,
+        },
       };
   }),
 }));
+
+function begun(draft: StreamDraft | null): boolean {
+  return draft !== null && (draft.text !== "" || draft.activities.length > 0);
+}
 
 function settleRunningActivities(
   activities: ChatMessage["activities"],
@@ -485,9 +504,29 @@ function settleRunningActivities(
       ? {
           ...activity,
           status: "error",
-          resultText: "The run ended before this tool returned.",
+          resultText: activity.agent
+            ? "The run ended before this agent finished."
+            : "The run ended before this tool returned.",
           endedAt,
         }
       : activity,
   );
+}
+
+let activityMessages: ChatMessage[] = [];
+
+/**
+ * `messages`, replaced only when a message comes or goes or its tool activity
+ * changes. For views that show no prose, so a streaming answer leaves them be.
+ */
+export function selectActivityMessages({ messages }: ChatState): ChatMessage[] {
+  const unchanged =
+    messages.length === activityMessages.length &&
+    messages.every(
+      (m, i) =>
+        m.id === activityMessages[i].id &&
+        m.activities === activityMessages[i].activities,
+    );
+  if (!unchanged) activityMessages = messages;
+  return activityMessages;
 }

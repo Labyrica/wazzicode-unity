@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/api";
+import { usePolling } from "@/hooks/usePolling";
 import { screenshotErrorMessage } from "@/lib/errorMessages";
-import { useChatStore } from "@/stores/useChatStore";
+import { selectActivityMessages, useChatStore } from "@/stores/useChatStore";
 
 /** Tools whose completion means the selected Unity view likely changed on screen. */
 const REFRESH_RE = /capture|play_mode|step|enter_play|exit_play|set_selection/;
@@ -42,7 +43,7 @@ export function useLiveScreenshot(
     new Map<string, { token: symbol; promise: Promise<void> }>(),
   );
   const running = useChatStore((s) => s.running);
-  const messages = useChatStore((s) => s.messages);
+  const messages = useChatStore(selectActivityMessages);
 
   const capture = useCallback(
     (target: ScreenshotKind = kind): Promise<void> => {
@@ -137,11 +138,7 @@ export function useLiveScreenshot(
   }, [capture, connected, kind, running]);
 
   // Soft interval — only while it's worth spending the bridge round-trip.
-  useEffect(() => {
-    if (!connected || !running) return;
-    const id = setInterval(() => void capture(kind), SOFT_INTERVAL_MS);
-    return () => clearInterval(id);
-  }, [connected, running, capture, kind]);
+  usePolling(capture, SOFT_INTERVAL_MS, connected && running);
 
   return { kind, pngPath, version, loading, error, selectKind, capture };
 }

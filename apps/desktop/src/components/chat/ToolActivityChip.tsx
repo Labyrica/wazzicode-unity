@@ -17,12 +17,12 @@ export default function ToolActivityChip({
   );
 }
 
-function StatusDot({ status }: { status: ToolActivity["status"] }) {
+export function StatusDot({ status }: { status: ToolActivity["status"] }) {
   const cls =
     status === "running"
       ? "bg-accent animate-dot-pulse"
       : status === "ok"
         ? "bg-success"
         : "bg-danger";
-  return <span className={`h-1.5 w-1.5 rounded-full ${cls}`} />;
+  return <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${cls}`} />;
 }

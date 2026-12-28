@@ -1,5 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useDebugStore, type DebugEntry } from "@/stores/useDebugStore";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { EventLevel } from "@/lib/eventSummary";
+import {
+  entrySummary,
+  pretty,
+  useDebugStore,
+  type DebugEntry,
+} from "@/stores/useDebugStore";
 import { useUiStore } from "@/stores/useUiStore";
 import { ChevronIcon } from "./icons";
 
@@ -17,7 +23,8 @@ import { ChevronIcon } from "./icons";
 export default function DebugDrawer() {
   const entries = useDebugStore((s) => s.entries);
   const clear = useDebugStore((s) => s.clear);
-  const { debugOpen, toggleDebug } = useUiStore();
+  const debugOpen = useUiStore((s) => s.debugOpen);
+  const toggleDebug = useUiStore((s) => s.toggleDebug);
   const [copied, setCopied] = useState(false);
   const [filter, setFilter] = useState("");
   const [errorsOnly, setErrorsOnly] = useState(false);
@@ -26,20 +33,27 @@ export default function DebugDrawer() {
 
   const shown = useMemo(() => {
     const q = filter.trim().toLowerCase();
+    if (!q && !errorsOnly) return entries;
     return entries.filter((e) => {
-      if (errorsOnly && e.level !== "error") return false;
+      const { label, detail, level } = entrySummary(e);
+      if (errorsOnly && level !== "error") return false;
       if (!q) return true;
       return (
-        e.label.toLowerCase().includes(q) ||
-        (e.detail?.toLowerCase().includes(q) ?? false) ||
+        label.toLowerCase().includes(q) ||
+        (detail?.toLowerCase().includes(q) ?? false) ||
         e.kind.toLowerCase().includes(q)
       );
     });
   }, [entries, filter, errorsOnly]);
 
   const errorCount = useMemo(
-    () => entries.filter((e) => e.level === "error").length,
+    () => entries.filter((e) => entrySummary(e).level === "error").length,
     [entries],
+  );
+
+  const toggleRow = useCallback(
+    (id: number) => setExpanded((cur) => (cur === id ? null : id)),
+    [],
   );
 
   // Follow the tail while open — unless the user is reading an expanded row.
@@ -53,11 +67,13 @@ export default function DebugDrawer() {
     // Copy what's on screen (filtered), with the raw event — that's what gets
     // pasted into a bug report.
     const text = shown
-      .map(
-        (e) =>
-          `${new Date(e.t).toISOString()} [${e.kind}] ${e.label}` +
-          `${e.detail ? ` — ${e.detail}` : ""}\n${e.raw}`,
-      )
+      .map((e) => {
+        const { label, detail } = entrySummary(e);
+        return (
+          `${new Date(e.t).toISOString()} [${e.kind}] ${label}` +
+          `${detail ? ` — ${detail}` : ""}\n${pretty(e.payload)}`
+        );
+      })
       .join("\n\n");
     try {
       await navigator.clipboard.writeText(text);
@@ -136,9 +152,7 @@ export default function DebugDrawer() {
                 key={e.id}
                 entry={e}
                 open={expanded === e.id}
-                onToggle={() =>
-                  setExpanded((cur) => (cur === e.id ? null : e.id))
-                }
+                onToggle={toggleRow}
               />
             ))
           )}
@@ -148,43 +162,42 @@ export default function DebugDrawer() {
   );
 }
 
-function Row({
+const Row = memo(function Row({
   entry,
   open,
   onToggle,
 }: {
   entry: DebugEntry;
   open: boolean;
-  onToggle: () => void;
+  onToggle: (id: number) => void;
 }) {
+  const { label, detail, level } = entrySummary(entry);
   return (
     <div>
       <button
-        onClick={onToggle}
+        onClick={() => onToggle(entry.id)}
         className="flex w-full items-baseline gap-1.5 rounded px-1 text-left transition-colors hover:bg-ink-900"
       >
         <span className="shrink-0 text-fg-dim">
           {new Date(entry.t).toLocaleTimeString()}
         </span>
-        <span className={`shrink-0 font-medium ${levelClass(entry.level)}`}>
-          {entry.label}
+        <span className={`shrink-0 font-medium ${levelClass(level)}`}>
+          {label}
         </span>
-        {entry.detail && (
-          <span className="min-w-0 flex-1 truncate text-fg-dim">
-            {entry.detail}
-          </span>
+        {detail && (
+          <span className="min-w-0 flex-1 truncate text-fg-dim">{detail}</span>
         )}
       </button>
       {open && (
         <pre className="mx-1 mb-1 mt-0.5 max-h-56 overflow-auto whitespace-pre-wrap break-all rounded border border-white/5 bg-ink-900 p-2 text-[10px] text-fg-muted">
-          {entry.raw}
+          {pretty(entry.payload)}
         </pre>
       )}
     </div>
   );
-}
+});
 
-function levelClass(level: DebugEntry["level"]): string {
+function levelClass(level: EventLevel): string {
   switch (level) {
     case "error":
       return "text-danger";

@@ -28,8 +28,9 @@
 //!    in the spawn environment (see `spawn.rs`) and OpenCode merges it over the
 //!    user's own config. The Unity MCP server is registered there (`mcp`
 //!    block), and answer-only runs select the `unity-reader` agent defined in
-//!    the same file — a tool set with no `write`/`edit` and `deny` permissions
-//!    for shell/network, so the Ask box physically cannot change the project.
+//!    the same file. Its tool set is an allowlist of `read`, `glob` and `grep`:
+//!    the merged config also holds the user's and the project's MCP servers, and
+//!    `task` starts a sub-agent that ignores the reader's own limits.
 //!
 //! 3. **Non-interactive by design.** Without the blanket-approval flag
 //!    (`--auto` on opencode ≥ 1.19, the legacy `--dangerously-skip-permissions`
@@ -37,8 +38,7 @@
 //!    *auto-rejected*, not prompted (verified in the CLI source: `run` replies
 //!    `reject` to every `permission.asked` when not in auto mode). Studio has
 //!    its own checkpoints/Undo recovery, so full runs pass the flag; read-only
-//!    runs omit it and let the deny rules + auto-reject stand between the agent
-//!    and anything destructive.
+//!    runs omit it.
 //!
 //! 4. **`--variant` is the reasoning-effort flag** (provider-specific, e.g.
 //!    `high`, `max`, `minimal`); `-s` resumes an existing session. There is no
@@ -63,9 +63,8 @@ pub fn build_args(settings: &Settings, input: &FlagInput) -> Vec<String> {
     args.push("--pure".into());
 
     if input.read_only {
-        // The ask agent strips write/edit and denies bash/web/webfetch/question.
-        // No blanket-approval flag: whatever the deny rules miss is
-        // auto-rejected non-interactively rather than prompted.
+        // No blanket-approval flag: anything the reader would need approval for
+        // is auto-rejected.
         args.push("--agent".into());
         args.push(READ_ONLY_AGENT.into());
     } else {
@@ -290,8 +289,7 @@ mod tests {
         );
         let agent = args.iter().position(|a| a == "--agent").unwrap();
         assert_eq!(args[agent + 1], "unity-reader");
-        // No blanket-approval flag on read-only runs: deny rules +
-        // non-interactive auto-reject are the gate.
+        // No blanket-approval flag on read-only runs.
         assert!(!args.iter().any(|a| a == skip_permissions_flag()));
     }
 

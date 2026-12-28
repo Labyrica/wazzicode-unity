@@ -14,7 +14,7 @@ import {
   collectUnityDiagnostics,
   type UnityDiagnostics,
 } from "@/lib/unityDiagnostics";
-import { useChatStore } from "@/stores/useChatStore";
+import { selectActivityMessages, useChatStore } from "@/stores/useChatStore";
 import type {
   UnityDiagnosticsIssue,
   UnityPlayModeStatus,
@@ -35,7 +35,7 @@ export default function UnityChecks({
   const { snapshot, loading, clearing, error, refresh, clearConsole } =
     useUnityDiagnostics(project, connected, active);
   const submitTask = useChatStore((state) => state.submitTask);
-  const messages = useChatStore((state) => state.messages);
+  const messages = useChatStore(selectActivityMessages);
   const [level, setLevel] = useState<"all" | "errors" | "warnings">("all");
   const [query, setQuery] = useState("");
   const [expanded, setExpanded] = useState<string | null>(null);

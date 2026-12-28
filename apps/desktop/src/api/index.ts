@@ -55,6 +55,8 @@ export const api = {
     invoke<ProjectInfo>("validate_unity_project", { path }),
   setCurrentProject: (path: string) =>
     invoke<Settings>("set_current_project", { path }),
+  /** Bring the project restored at launch up to date, as `setCurrentProject` does for a picked one. */
+  healCurrentProject: () => invoke<void>("heal_current_project"),
   readProjectMap: (project: string) =>
     invoke<ProjectMapData | null>("read_project_map", { project }),
   queryProjectMap: (project: string, query: string, limit = 50) =>

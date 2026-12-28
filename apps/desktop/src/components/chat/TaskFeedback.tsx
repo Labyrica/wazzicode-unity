@@ -1,3 +1,4 @@
+import { currentStepLabel } from "@/lib/activityGroups";
 import { useChatStore } from "@/stores/useChatStore";
 import { BACKENDS } from "@/types/settings";
 
@@ -6,7 +7,8 @@ export default function TaskFeedback() {
   const running = useChatStore((s) => s.running);
   const activeRunId = useChatStore((s) => s.activeRunId);
   const cancelRequested = useChatStore((s) => s.cancelRequested);
-  const draft = useChatStore((s) => s.draft);
+  const activities = useChatStore((s) => s.draft?.activities);
+  const writing = useChatStore((s) => /\S/.test(s.draft?.text ?? ""));
   const backend = useChatStore((s) => s.session.backend ?? "claude");
   const queuedTasks = useChatStore((s) => s.queuedTasks);
   const queuePauseReason = useChatStore((s) => s.queuePauseReason);
@@ -17,9 +19,8 @@ export default function TaskFeedback() {
 
   if (!running && queuedTasks.length === 0) return null;
 
-  const activities = draft?.activities ?? [];
-  const complete = activities.filter((a) => a.status !== "running").length;
-  const current = [...activities].reverse().find((a) => a.status === "running");
+  const complete = (activities ?? []).filter((a) => a.status !== "running").length;
+  const current = currentStepLabel(activities ?? []);
 
   let label = "";
   let detail = "";
@@ -30,12 +31,12 @@ export default function TaskFeedback() {
     label = "Starting your task…";
     detail = `Connecting ${BACKENDS[backend].label} to the project`;
   } else if (current) {
-    label = current.friendlyLabel;
+    label = current;
     detail =
       complete > 0
         ? `${complete} ${complete === 1 ? "step" : "steps"} complete`
         : "Working in your project";
-  } else if (draft?.text.trim()) {
+  } else if (writing) {
     label = "Writing up the result…";
     detail =
       complete > 0

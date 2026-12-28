@@ -23,6 +23,8 @@ const STANDARD_LABELS: Record<string, string> = {
   TodoWrite: "Planning steps",
   WebFetch: "Looking something up",
   WebSearch: "Searching the web",
+  Agent: "Delegating a step",
+  Task: "Delegating a step",
 };
 
 /** Unity tool short-names (after stripping the MCP prefix). */

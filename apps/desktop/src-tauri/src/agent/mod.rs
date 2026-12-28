@@ -15,6 +15,7 @@ pub mod opencode;
 pub mod options;
 pub mod session;
 pub mod spawn;
+pub mod subagents;
 
 pub use backend::Backend;
 pub use options::{AgentModelOption, AgentRunOptions};

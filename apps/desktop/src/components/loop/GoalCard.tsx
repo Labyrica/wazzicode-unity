@@ -47,8 +47,10 @@ export default function GoalCard() {
     settings?.agentBackend,
     settings?.model,
     settings?.codexModel,
+    settings?.opencodeModel,
     settings?.effort,
     settings?.codexEffort,
+    settings?.opencodeEffort,
   ]);
 
   const backend = BACKENDS[runOptions.backend];
@@ -61,16 +63,17 @@ export default function GoalCard() {
   const canStart =
     goal.trim().length > 0 && !starting && !cliInstalling && !!project;
 
-  function onStart() {
+  async function onStart() {
     if (!canStart || !project) return;
-    void start(project, goal.trim(), {
+    const started = await start(project, goal.trim(), {
       maxIterations,
       maxCostUsd: backend.reportsCost ? maxCostUsd : 0,
       qaEvery: qaEnabled ? 1 : 0,
       referenceImages: images.map((a) => a.path),
       agent: runOptions,
     });
-    clearAttachments();
+    // After a failed start the images stay, so the next try still sends them.
+    if (started) clearAttachments();
   }
 
   return (

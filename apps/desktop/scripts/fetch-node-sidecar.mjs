@@ -87,7 +87,13 @@ async function main() {
     if (isWin) {
       // Extract just node.exe (junk-paths, -j) from the archive.
       const inner = `${base}/node.exe`;
-      execFileSync("unzip", ["-j", "-o", archive, inner, "-d", tmp], { stdio: "inherit" });
+      if (process.platform === "win32") {
+        // Windows has no unzip, but its own tar reads zip files.
+        const tar = path.join(process.env.SystemRoot, "System32", "tar.exe");
+        execFileSync(tar, ["-xf", archive, "-C", tmp, "--strip-components=1", inner], { stdio: "inherit" });
+      } else {
+        execFileSync("unzip", ["-j", "-o", archive, inner, "-d", tmp], { stdio: "inherit" });
+      }
       copyFileSync(path.join(tmp, "node.exe"), outPath);
     } else {
       // Extract just <base>/bin/node from the gzip tarball.

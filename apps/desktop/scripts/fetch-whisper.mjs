@@ -97,16 +97,11 @@ async function copyOnnxRuntime() {
   });
   const ortDist = path.join(findPkgRoot(ortEntry), "dist");
 
-  // Copy ONLY the runtime variants the wasm backend actually loads. The dist dir
-  // also ships asyncify/jspi/webgl/training builds — vendoring all of them adds
-  // ~90MB to the installer for code that never executes.
-  //
-  // `.jsep.*` is the unified WebGPU+WASM build ORT loads by default; the plain
-  // `ort-wasm-simd-threaded.*` is its non-jsep fallback. The paired `.mjs` is the
-  // JS glue each `.wasm` needs, so they must travel together.
+  // Copy ONLY the runtime `src/lib/dictation/whisper.worker.ts` names. The dist
+  // dir also ships WebGPU builds (jsep/asyncify/jspi) — vendoring those adds
+  // 64MB to the installer for code that never executes. The `.mjs` is the JS glue
+  // its `.wasm` needs, so they must travel together.
   const KEEP = new Set([
-    "ort-wasm-simd-threaded.jsep.wasm",
-    "ort-wasm-simd-threaded.jsep.mjs",
     "ort-wasm-simd-threaded.wasm",
     "ort-wasm-simd-threaded.mjs",
   ]);

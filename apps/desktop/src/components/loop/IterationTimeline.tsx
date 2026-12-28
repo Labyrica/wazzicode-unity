@@ -59,7 +59,8 @@ function IterationCard({ iter }: { iter: LoopIteration }) {
       )}
 
       <div className="flex items-center justify-between text-[11px] text-fg-dim">
-        <span>${iter.costUsd.toFixed(2)}</span>
+        {/* Codex reports no price, which arrives here as 0. */}
+        <span>{iter.costUsd > 0 && `$${iter.costUsd.toFixed(2)}`}</span>
         {iter.commitSha ? (
           <span className="font-mono" title="Git checkpoint">
             {iter.commitSha}

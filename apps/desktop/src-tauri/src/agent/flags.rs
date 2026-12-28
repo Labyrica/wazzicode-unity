@@ -1,11 +1,12 @@
 //! Build the argument vector for a headless agent run.
 //!
 //! [`build_args`] dispatches on the selected [`Backend`]: the Claude builder
-//! lives here (verified against Claude Code CLI 2.1.209), the Codex one in
+//! lives here (verified against Claude Code CLI 2.1.358), the Codex one in
 //! [`crate::agent::codex`], the OpenCode one in [`crate::agent::opencode`].
 //! Neither passes the prompt as an argument — it's written to the child's stdin
 //! (see `spawn.rs`).
 
+use crate::agent::subagents;
 use crate::agent::AgentRunOptions;
 use crate::agent::Backend;
 use crate::mcpconfig::McpEntry;
@@ -19,7 +20,8 @@ use std::path::Path;
 /// handed to the child as `OPENCODE_CONFIG` at spawn time. All describe the
 /// same server (see `mcpconfig`).
 pub struct FlagInput<'a> {
-    /// App-managed `--mcp-config` file (Claude).
+    /// App-managed `--mcp-config` file (Claude). The `--agents` file sits next
+    /// to it (see [`crate::agent::subagents::agents_file`]).
     pub mcp_config_path: &'a Path,
     /// The same server as a backend-neutral entry (Codex / the OpenCode config
     /// renderer).
@@ -36,49 +38,55 @@ pub struct FlagInput<'a> {
     pub run_options: Option<&'a AgentRunOptions>,
     /// Answer-only run (the project map's Ask box): the agent may read the
     /// project but must not change it. Enforced by the CLI, not by asking
-    /// nicely — Claude gets a read-only `--allowedTools` list, Codex gets an
-    /// OS-level read-only sandbox and no MCP server, OpenCode gets a
-    /// write/editor-stripped `unity-reader` agent with deny permissions and no
-    /// MCP server.
+    /// nicely — Claude gets three reading tools and no MCP server, Codex gets an
+    /// OS-level read-only sandbox with no MCP server or ChatGPT app, OpenCode
+    /// gets the `unity-reader` agent, which has the same three tools.
     pub read_only: bool,
 }
 
-/// Tools we hand Claude. `--allowedTools` is variadic (`<tools...>`), so each
-/// entry is pushed as its own argv element after the flag. `mcp__unity-vibe-os`
-/// (no `__tool` suffix) whitelists every tool exposed by that MCP server, so
-/// Claude can drive Unity without us enumerating all 60-odd `unity_*` tools.
-/// Studio runs these tools non-interactively; checkpoints and project-level
-/// guards provide recovery without leaving a hidden approval prompt behind.
-const ALLOWED_TOOLS: &[&str] = &[
+/// Built-in tools of a full run. Two flags take this list and they do different
+/// jobs: `--tools` decides what exists, for the run and its sub-agents, while
+/// `--allowedTools` only waives the approval prompt and restricts nothing.
+/// Without `--tools` the CLI adds tools that break a headless Studio run:
+/// `EnterWorktree` moves it to a copy of the project the Editor doesn't have
+/// open, `ScheduleWakeup` keeps it alive and replaces its answer.
+const TOOLS: &[&str] = &[
     "Bash",
+    // The shell on a Windows machine without Git Bash.
+    "PowerShell",
     "Read",
     "Glob",
     "Grep",
     "Edit",
     "Write",
-    "MultiEdit",
     "TodoWrite",
+    "TaskCreate",
+    "TaskGet",
+    "TaskList",
+    "TaskUpdate",
     "WebFetch",
     "WebSearch",
-    "mcp__unity-vibe-os",
+    "LSP",
+    "Skill",
+    // The CLI defers MCP tool schemas; this is how the agent loads them.
+    "ToolSearch",
+    "Agent",
 ];
 
-/// Tools for an answer-only run. Every one of these reads; none of them writes,
-/// runs a shell, or reaches the Unity bridge. Whitelisting is the enforcement —
-/// a tool absent from `--allowedTools` cannot be called at all, so the question
-/// box physically cannot edit the project even if the model decides to try.
+/// Every tool of an answer-only run. `--tools` leaves nothing else to call, and
+/// `--strict-mcp-config` without a config leaves no MCP server either.
 const READ_ONLY_TOOLS: &[&str] = &["Read", "Glob", "Grep"];
 
 /// Assemble the full argv (everything after the program name) for `backend`.
 pub fn build_args(backend: Backend, settings: &Settings, input: &FlagInput) -> Vec<String> {
     match backend {
-        Backend::Claude => build_claude_args(settings, input),
+        Backend::Claude => build_claude_args(settings, input, subagents::supported()),
         Backend::Codex => crate::agent::codex::build_args(settings, input),
         Backend::Opencode => crate::agent::opencode::build_args(settings, input),
     }
 }
 
-fn build_claude_args(settings: &Settings, input: &FlagInput) -> Vec<String> {
+fn build_claude_args(settings: &Settings, input: &FlagInput, agents: bool) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-p".into(),
         "--output-format".into(),
@@ -94,34 +102,46 @@ fn build_claude_args(settings: &Settings, input: &FlagInput) -> Vec<String> {
     args.push("--permission-mode".into());
     args.push("bypassPermissions".into());
 
-    // Variadic: flag once, then one arg per tool. The next token is a `--`
-    // flag, which stops the collection.
-    args.push("--allowedTools".into());
+    // One comma-separated value per flag: some CLI versions refuse to start on
+    // these lists when they are spread over several arguments.
     let tools = if input.read_only {
         READ_ONLY_TOOLS
     } else {
-        ALLOWED_TOOLS
-    };
-    for tool in tools {
-        args.push((*tool).to_string());
+        TOOLS
     }
-    // Companion MCP servers (Pyrite) are whitelisted the same way, per server.
-    if !input.read_only {
-        for c in &input.mcp_entry.companions {
-            args.push(format!("mcp__{}", c.name));
-        }
-    }
+    .join(",");
+    let mut allowed = tools.clone();
+    args.push("--tools".into());
+    args.push(tools);
 
-    // App-managed MCP config, and *only* that config — `--strict-mcp-config`
-    // ignores any project `.mcp.json`, so machine-specific paths never leak
-    // into the game repo and no interactive server-approval is needed. An
-    // answer-only run gets no MCP server at all: nothing in its tool list could
-    // call one, and leaving it out means the Unity bridge is never touched.
+    // Only the servers in `--mcp-config` count, so the run is reproducible and
+    // machine-specific paths stay out of the game repo. Without it the CLI also
+    // starts the project's `.mcp.json` servers, unasked, and connects the user's
+    // own servers and connectors.
+    args.push("--strict-mcp-config".into());
     if !input.read_only {
         args.push("--mcp-config".into());
         args.push(input.mcp_config_path.to_string_lossy().into_owned());
-        args.push("--strict-mcp-config".into());
+        // A server name without a `__tool` suffix allows all of its tools, so we
+        // don't enumerate the 60-odd `unity_*` ones.
+        allowed.push_str(",mcp__unity-vibe-os");
+        for c in &input.mcp_entry.companions {
+            allowed.push_str(&format!(",mcp__{}", c.name));
+        }
+
+        if agents {
+            args.push("--agents".into());
+            args.push(
+                subagents::agents_file(input.mcp_config_path)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        args.push("--disallowedTools".into());
+        args.push(subagents::DENIED.join(","));
     }
+    args.push("--allowedTools".into());
+    args.push(allowed);
 
     if let Some(model) = effective_model(settings, input, Backend::Claude) {
         args.push("--model".into());
@@ -202,6 +222,15 @@ mod tests {
         )
     }
 
+    fn value<'a>(args: &'a [String], flag: &str) -> &'a str {
+        let at = args.iter().position(|arg| arg == flag).expect(flag);
+        &args[at + 1]
+    }
+
+    fn list<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
+        value(args, flag).split(',').collect()
+    }
+
     #[test]
     fn companion_servers_are_whitelisted_except_for_read_only_runs() {
         let cfg = PathBuf::from("/tmp/mcp.json");
@@ -220,20 +249,23 @@ mod tests {
             read_only,
         };
         let args = build_args(Backend::Claude, &Settings::default(), &input(false));
-        assert!(args.contains(&"mcp__pyrite".to_string()));
+        assert!(list(&args, "--allowedTools").contains(&"mcp__pyrite"));
         let ro = build_args(Backend::Claude, &Settings::default(), &input(true));
-        assert!(!ro.contains(&"mcp__pyrite".to_string()));
+        assert!(!ro.iter().any(|arg| arg.contains("mcp__")));
     }
 
     #[test]
-    fn includes_core_flags_and_variadic_tools() {
+    fn a_full_run_gets_its_tools_the_unity_server_and_no_prompts() {
         let args = claude_args(&Settings::default(), None, None);
         assert!(args.contains(&"stream-json".to_string()));
         assert!(args.contains(&"--include-partial-messages".to_string()));
         assert!(args.contains(&"--strict-mcp-config".to_string()));
-        // Variadic tools each present as their own arg.
-        assert!(args.contains(&"mcp__unity-vibe-os".to_string()));
-        assert!(args.contains(&"Read".to_string()));
+        assert_eq!(value(&args, "--mcp-config"), "/tmp/mcp.json");
+        assert_eq!(list(&args, "--tools"), TOOLS);
+        // Everything the run has is allowed: nobody could answer a prompt.
+        let allowed = list(&args, "--allowedTools");
+        assert!(TOOLS.iter().all(|tool| allowed.contains(tool)));
+        assert!(allowed.contains(&"mcp__unity-vibe-os"));
         // App-managed runs never stop for an invisible permission prompt.
         let i = args.iter().position(|a| a == "--permission-mode").unwrap();
         assert_eq!(args[i + 1], "bypassPermissions");
@@ -261,17 +293,40 @@ mod tests {
                 read_only: true,
             },
         );
-        assert!(args.contains(&"Read".to_string()));
-        assert!(args.contains(&"Grep".to_string()));
-        for forbidden in ["Edit", "Write", "MultiEdit", "Bash", "mcp__unity-vibe-os"] {
-            assert!(
-                !args.contains(&forbidden.to_string()),
-                "{forbidden} must not be reachable from an answer-only run"
-            );
-        }
-        // No MCP server either, so the Unity bridge is never touched.
+        // `--tools` is what takes the others away; `--allowedTools` restricts
+        // nothing under bypassPermissions.
+        assert_eq!(list(&args, "--tools"), ["Read", "Glob", "Grep"]);
+        assert_eq!(list(&args, "--allowedTools"), ["Read", "Glob", "Grep"]);
+        // No MCP server: not ours, and not one the user or the project set up.
         assert!(!args.contains(&"--mcp-config".to_string()));
-        assert!(!args.contains(&"--strict-mcp-config".to_string()));
+        assert!(args.contains(&"--strict-mcp-config".to_string()));
+        assert!(!args.contains(&"--agents".to_string()));
+    }
+
+    #[test]
+    fn full_runs_bring_their_own_agent_types_and_deny_the_built_in_ones() {
+        let args = |resume_session_id, agents| {
+            build_claude_args(
+                &Settings::default(),
+                &FlagInput {
+                    mcp_config_path: Path::new("/tmp/mcp.json"),
+                    mcp_entry: &entry(),
+                    resume_session_id,
+                    max_turns: Some(60),
+                    run_options: None,
+                    read_only: false,
+                },
+                agents,
+            )
+        };
+        for resume in [None, Some("sess-123")] {
+            let args = args(resume, true);
+            assert_eq!(value(&args, "--agents"), "/tmp/mcp.agents.json");
+            assert!(list(&args, "--tools").contains(&"Agent"));
+            assert!(list(&args, "--disallowedTools").contains(&"Agent(general-purpose)"));
+        }
+        // A CLI that can't read the file would refuse to start with the flag.
+        assert!(!args(None, false).contains(&"--agents".to_string()));
     }
 
     #[test]

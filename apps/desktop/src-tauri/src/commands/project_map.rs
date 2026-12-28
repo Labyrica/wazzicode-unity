@@ -325,12 +325,12 @@ pub async fn query_project_map(
             })?;
     let map = reconcile_project_map(app, project, state, true).await?;
     let refreshed = before.as_ref() != Some(&ProjectMapRevision::from(&map.manifest));
-    Ok(project_map_query_result(
-        map,
-        &query,
-        limit.unwrap_or(50),
-        refreshed,
-    ))
+    // Scores every entity: about half a second for a map of 30,000.
+    tokio::task::spawn_blocking(move || {
+        project_map_query_result(map, &query, limit.unwrap_or(50), refreshed)
+    })
+    .await
+    .map_err(|error| AppError::Other(format!("project map query task failed: {error}")))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -358,8 +358,7 @@ const ASK_MAX_TURNS: u32 = 12;
 ///
 /// Runs one cold agent turn with a read-only tool set (see
 /// [`crate::agent::flags::FlagInput::read_only`]) and returns its prose answer
-/// plus the entities it cited, so the drawer can highlight them. Nothing here
-/// can write: the turn gets no MCP server and no edit/shell tools.
+/// plus the entities it cited, so the drawer can highlight them.
 #[tauri::command]
 pub async fn ask_project_map(
     app: AppHandle,
@@ -409,10 +408,13 @@ pub async fn ask_project_map(
         args,
         ask_prompt(&project, &question),
     )
-    .map_err(|error| AppError::Other(error.to_string()))?;
+    .await?;
     let info = join
         .await
         .map_err(|error| AppError::Other(format!("ask task failed: {error}")))?;
+    if let Some(error) = crate::looprunner::turn_failure(backend, &info) {
+        return Err(AppError::Other(error));
+    }
 
     let text = info.result_text.unwrap_or_default();
     let known: HashSet<&str> = map.entities.iter().map(|e| e.id.as_str()).collect();
@@ -786,26 +788,31 @@ fn tokenize_query(value: &str) -> Vec<String> {
     }
 }
 
+/// Lower-case words of `value`, split at everything that isn't an ASCII letter
+/// or digit and at camel-case boundaries: `HTTPServerConfig` is `http server
+/// config`. Runs over every name, path and fact of the map for each query.
 fn tokenize_text(value: &str) -> Vec<String> {
-    static LOWER_UPPER: OnceLock<regex::Regex> = OnceLock::new();
-    static ACRONYM_WORD: OnceLock<regex::Regex> = OnceLock::new();
-    let lower_upper = LOWER_UPPER.get_or_init(|| {
-        regex::Regex::new(r"([a-z0-9])([A-Z])").expect("camel-case boundary regex")
-    });
-    let acronym_word = ACRONYM_WORD.get_or_init(|| {
-        regex::Regex::new(r"([A-Z]+)([A-Z][a-z])").expect("acronym boundary regex")
-    });
-    let separated = lower_upper.replace_all(value, "$1 $2");
-    let separated = acronym_word.replace_all(&separated, "$1 $2");
     let mut seen = HashSet::new();
-    separated
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .filter_map(|token| {
-            let token = normalize_query_token(&token.to_lowercase());
-            seen.insert(token.clone()).then_some(token)
-        })
-        .collect()
+    let mut tokens = Vec::new();
+    for word in value.split(|character: char| !character.is_ascii_alphanumeric()) {
+        let bytes = word.as_bytes();
+        let mut start = 0;
+        for end in 1..=bytes.len() {
+            let boundary = bytes.get(end).map_or(true, |next| {
+                next.is_ascii_uppercase()
+                    && (!bytes[end - 1].is_ascii_uppercase()
+                        || bytes.get(end + 1).is_some_and(u8::is_ascii_lowercase))
+            });
+            if boundary {
+                let token = normalize_query_token(&word[start..end].to_ascii_lowercase());
+                if seen.insert(token.clone()) {
+                    tokens.push(token);
+                }
+                start = end;
+            }
+        }
+    }
+    tokens
 }
 
 fn normalize_query_token(token: &str) -> String {

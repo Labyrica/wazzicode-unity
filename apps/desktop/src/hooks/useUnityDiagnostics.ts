@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/api";
+import { usePolling } from "@/hooks/usePolling";
 import { friendlyError } from "@/lib/errorMessages";
 import type { UnityDiagnosticsSnapshot } from "@/types/unityDiagnostics";
 
@@ -92,11 +93,9 @@ export function useUnityDiagnostics(
   }, [connected]);
 
   useEffect(() => {
-    if (!active || !connected) return;
-    void refresh();
-    const interval = setInterval(() => void refresh(), CONNECTED_REFRESH_MS);
-    return () => clearInterval(interval);
+    if (active && connected) void refresh();
   }, [active, connected, refresh]);
+  usePolling(refresh, CONNECTED_REFRESH_MS, active && connected);
 
   return {
     snapshot,

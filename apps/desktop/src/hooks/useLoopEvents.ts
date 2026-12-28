@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useLoopStore } from "@/stores/useLoopStore";
 import { useDebugStore, compact } from "@/stores/useDebugStore";
+import { currentStepLabel } from "@/lib/activityGroups";
 import { initialDraft, reduceStream } from "@/lib/streamMapper";
 import type { LoopState } from "@/types/loop";
 
@@ -51,10 +52,7 @@ export function useLoopEvents() {
 
     void listen<unknown>(`agent:stream:${currentRunId}`, (e) => {
       draft = reduceStream(draft, e.payload);
-      const running = [...draft.activities]
-        .reverse()
-        .find((a) => a.status === "running");
-      setNowDoing(running?.friendlyLabel ?? "Thinking…");
+      setNowDoing(currentStepLabel(draft.activities) ?? "Thinking…");
     }).then((u) => {
       if (cancelled) u();
       else un = u;

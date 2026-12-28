@@ -76,7 +76,16 @@ pub fn run() {
                 log::warn!("could not grant captures dir to asset scope: {e}");
             }
 
-            app.manage(AppState::new(cfg_dir, initial));
+            let state = AppState::new(cfg_dir.clone(), initial);
+            // The window can't load while this thread is busy. Whoever needs the
+            // settings before they are final waits for the lock.
+            let mut current = state.settings.clone().try_write_owned()?;
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Err(e) = settings::follow_catalogs(&cfg_dir, &mut current) {
+                    log::warn!("could not save the model defaults: {e}");
+                }
+            });
+            app.manage(state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -92,6 +101,7 @@ pub fn run() {
             commands::opencode::set_opencode_default_model,
             commands::project::validate_unity_project,
             commands::project::set_current_project,
+            commands::project::heal_current_project,
             commands::project_map::read_project_map,
             commands::project_map::query_project_map,
             commands::project_map::refresh_project_map,
@@ -142,6 +152,11 @@ pub fn run() {
             commands::unity_editor::unity_editor_launch,
             commands::unity_editor::unity_hub_projects,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|_, event| {
+            if let tauri::RunEvent::Exit = event {
+                agent::spawn::stop_all();
+            }
+        });
 }

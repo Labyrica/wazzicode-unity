@@ -987,7 +987,7 @@ function EntityBrowser({
           </button>
         </div>
         <div
-          className="mt-3 grid grid-cols-4 gap-1.5"
+          className="mt-3 flex flex-wrap gap-1.5"
           role="group"
           aria-label="Filter project map"
         >
@@ -1001,7 +1001,7 @@ function EntityBrowser({
                 aria-pressed={active}
                 disabled={mapBusy || (count === 0 && !active)}
                 onClick={() => onFacet(item.id)}
-                className={`flex min-w-0 items-center justify-center gap-1 rounded-lg border px-1.5 py-1.5 text-[10px] font-medium disabled:opacity-35 ${
+                className={`flex items-center gap-1 rounded-lg border px-1.5 py-1.5 text-[10px] font-medium disabled:opacity-35 ${
                   active
                     ? "border-accent bg-accent text-fg"
                     : "border-ink-700 bg-white text-fg-muted hover:border-ink-600 hover:bg-ink-800"
@@ -1010,7 +1010,7 @@ function EntityBrowser({
                 {item.label}
                 <span
                   className={`rounded px-1 text-[9px] tabular-nums ${
-                    active ? "bg-white/60 text-fg" : "bg-ink-850 text-fg-dim"
+                    active ? "bg-white text-fg" : "bg-ink-850 text-fg-dim"
                   }`}
                 >
                   {count.toLocaleString()}

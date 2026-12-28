@@ -51,6 +51,27 @@ export interface ToolActivity {
   resultRawTruncated?: boolean;
   startedAt: number;
   endedAt?: number;
+  /** Agent call this step ran under. Absent on the lead's own steps and in
+   *  sessions saved before sub-agents were tracked. */
+  parentId?: string;
+  /** Present on the call that started a sub-agent. */
+  agent?: SubAgent;
+}
+
+/** A sub-agent, kept on the `Agent` call that started it. */
+export interface SubAgent {
+  /** What the lead asked for, in a few words. */
+  description?: string;
+  /** Agent type, e.g. "scout" or "coder". */
+  type?: string;
+  /** The CLI's own id. Some of its status lines carry nothing else. */
+  taskId?: string;
+  /** Runs in the background, so its tool_result is only a launch receipt. */
+  background?: boolean;
+  /** Its latest step, in a few words. */
+  progress?: string;
+  /** Tool calls as counted by the CLI, which may not stream all of them. */
+  stepCount?: number;
 }
 
 export type ChatRole = "user" | "assistant" | "system";

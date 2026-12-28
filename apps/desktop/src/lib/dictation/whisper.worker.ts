@@ -15,10 +15,20 @@ import { MODEL_BASE, MODEL_ID, ORT_BASE } from "./config";
 env.allowRemoteModels = false;
 env.allowLocalModels = true;
 env.localModelPath = MODEL_BASE;
+// The runtime ships with the app; a cached copy could outlive an update.
+env.useWasmCache = false;
 
 const wasmBackend = env.backends.onnx.wasm;
 if (wasmBackend) {
-  wasmBackend.wasmPaths = ORT_BASE;
+  // Name both files. Given only the folder, ORT asks for its WebGPU runtime
+  // (`.asyncify`), which isn't vendored and which `device: "wasm"` doesn't need.
+  // Absolute, because Vite's dev server won't let code import `/ort/…` from
+  // `public/`.
+  const ort = new URL(ORT_BASE, self.location.href).href;
+  wasmBackend.wasmPaths = {
+    mjs: `${ort}ort-wasm-simd-threaded.mjs`,
+    wasm: `${ort}ort-wasm-simd-threaded.wasm`,
+  };
   // Multi-threaded ORT needs SharedArrayBuffer, which needs cross-origin
   // isolation (COOP/COEP) that a Tauri webview doesn't provide. Ask for one
   // thread rather than let ORT fail over noisily.
@@ -44,6 +54,9 @@ function load(): Promise<Asr> {
     asrPromise = pipeline("automatic-speech-recognition", MODEL_ID, {
       dtype: "q8",
       device: "wasm",
+      // At its default level this ORT rejects the quantized decoder ("Missing
+      // required scale", microsoft/onnxruntime#28306).
+      session_options: { graphOptimizationLevel: "basic" },
     });
   }
   return asrPromise;

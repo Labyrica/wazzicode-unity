@@ -28,10 +28,9 @@ export default function MessageList() {
     const newTurn = messages.length > previousCountRef.current;
     previousCountRef.current = messages.length;
     if (!pinnedRef.current) return;
-    const reducedMotion = window.matchMedia(
-      "(prefers-reduced-motion: reduce)",
-    ).matches;
-    const smooth = newTurn && !reducedMotion;
+    const smooth =
+      newTurn &&
+      !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     programmaticScrollRef.current = true;
     bottomRef.current?.scrollIntoView({
       behavior: smooth ? "smooth" : "auto",

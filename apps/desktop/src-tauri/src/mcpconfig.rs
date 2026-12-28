@@ -14,6 +14,7 @@
 //!
 //! Both paths therefore describe one server, from one source of truth.
 
+use crate::agent::subagents;
 use crate::error::AppResult;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -220,10 +221,10 @@ pub fn mcp_entry(app: &AppHandle, project: &Path) -> McpEntry {
     }
 }
 
-/// Write `<config_dir>/mcp/<projectHash>.json` (Claude's `--mcp-config`) and
-/// return its path. `config_dir` is the app's config dir (already
-/// `.../unity-vibe-studio`). `app` is needed to resolve the bundled sidecar +
-/// uvibe.cjs in release builds.
+/// Write `<config_dir>/mcp/<projectHash>.json` (Claude's `--mcp-config`), plus
+/// the `--agents` file next to it, and return its path. `config_dir` is the
+/// app's config dir (already `.../unity-vibe-studio`). `app` is needed to
+/// resolve the bundled sidecar + uvibe.cjs in release builds.
 pub fn ensure_mcp_config(app: &AppHandle, config_dir: &Path, project: &Path) -> AppResult<PathBuf> {
     let dir = config_dir.join("mcp");
     std::fs::create_dir_all(&dir)?;
@@ -231,6 +232,10 @@ pub fn ensure_mcp_config(app: &AppHandle, config_dir: &Path, project: &Path) -> 
 
     let entry = mcp_entry(app, project);
     std::fs::write(&file, serde_json::to_vec_pretty(&claude_config(&entry))?)?;
+    std::fs::write(
+        subagents::agents_file(&file),
+        serde_json::to_vec_pretty(&subagents::definitions())?,
+    )?;
     Ok(file)
 }
 
@@ -259,9 +264,8 @@ fn claude_config(entry: &McpEntry) -> serde_json::Value {
 /// `opencode run` has no `--mcp-config` flag, so this file — handed to the child
 /// as `OPENCODE_CONFIG` (see `agent::spawn`) — is the only way to give an
 /// OpenCode run the same `unity-vibe-os` server Claude and Codex get. It also
-/// defines the `unity-reader` primary agent used by answer-only runs: write,
-/// edit, shell, web and every `unity-vibe-os` tool are denied, so the project
-/// map's Ask box physically cannot change the project.
+/// defines the `unity-reader` primary agent used by answer-only runs, which has
+/// three reading tools and nothing else.
 pub fn ensure_opencode_config(app: &AppHandle, project: &Path) -> AppResult<PathBuf> {
     let dir = crate::store::config_dir()?.join("mcp");
     std::fs::create_dir_all(&dir)?;
@@ -273,7 +277,7 @@ pub fn ensure_opencode_config(app: &AppHandle, project: &Path) -> AppResult<Path
 }
 
 /// Render the OpenCode config value for one MCP `entry`. Pure so the shape (and
-/// the read-only agent's denials) can be asserted without a Tauri `AppHandle`.
+/// the read-only agent's tools) can be asserted without a Tauri `AppHandle`.
 fn opencode_config(entry: &McpEntry) -> serde_json::Value {
     let mut command = vec![entry.command.clone()];
     command.extend(entry.args.iter().cloned());
@@ -290,15 +294,16 @@ fn opencode_config(entry: &McpEntry) -> serde_json::Value {
         },
         "agent": {
             "unity-reader": {
-                "description": "Read-only Unity project Q&A. Denies every write, shell, web and bridge tool.",
+                "description": "Read-only Unity project Q&A.",
                 "mode": "primary",
+                // An allowlist: naming the tools to remove left the user's and
+                // the project's own MCP servers, and `task`, whose sub-agent
+                // has a shell, file edits and the Unity bridge.
                 "tools": {
-                    "write": false,
-                    "edit": false,
-                    "bash": false,
-                    "webfetch": false,
-                    "websearch": false,
-                    "unity-vibe-os*": false
+                    "*": false,
+                    "read": true,
+                    "glob": true,
+                    "grep": true
                 },
                 "permission": {
                     "edit": "deny",
@@ -312,8 +317,6 @@ fn opencode_config(entry: &McpEntry) -> serde_json::Value {
         let mut cmd = vec![c.command.clone()];
         cmd.extend(c.args.iter().cloned());
         config["mcp"][&c.name] = serde_json::json!({ "type": "local", "command": cmd, "enabled": true });
-        // The read-only reader must not reach companion tools either.
-        config["agent"]["unity-reader"]["tools"][format!("{}*", c.name)] = serde_json::json!(false);
     }
     config
 }
@@ -524,12 +527,11 @@ mod tests {
     }
 
     #[test]
-    fn companion_servers_join_the_opencode_config_and_stay_off_the_reader() {
+    fn companion_servers_join_the_opencode_config() {
         let mut entry = test_entry();
         entry.companions = vec![pyrite()];
         let oc = opencode_config(&entry);
         assert_eq!(oc["mcp"]["pyrite"]["command"][1], "/opt/pyrite.mjs");
-        assert_eq!(oc["agent"]["unity-reader"]["tools"]["pyrite*"], false);
         entry.companions.clear();
         assert!(opencode_config(&entry)["mcp"].get("pyrite").is_none());
     }
@@ -564,10 +566,11 @@ mod tests {
         );
         let reader = &config["agent"]["unity-reader"];
         assert_eq!(reader["mode"], "primary");
-        assert_eq!(reader["tools"]["write"], false);
-        assert_eq!(reader["tools"]["edit"], false);
-        assert_eq!(reader["tools"]["bash"], false);
-        assert_eq!(reader["tools"]["unity-vibe-os*"], false);
+        // The whole list, so a tool or MCP server nobody thought of stays off.
+        assert_eq!(
+            reader["tools"],
+            serde_json::json!({ "*": false, "read": true, "glob": true, "grep": true })
+        );
         assert_eq!(reader["permission"]["edit"], "deny");
         assert_eq!(reader["permission"]["bash"], "deny");
     }
