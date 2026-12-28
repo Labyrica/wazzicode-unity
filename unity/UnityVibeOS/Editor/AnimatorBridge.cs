@@ -90,6 +90,7 @@ namespace UnityVibeOS
 
             bool fromAny = p.TryGetValue("fromAnyState", out var fa) && fa != null && Convert.ToBoolean(fa);
             bool create = p.TryGetValue("create", out var cr) && cr != null && Convert.ToBoolean(cr);
+            var conditions = ParseConditions(p);
 
             AnimatorStateTransition transition = null;
             string label;
@@ -118,27 +119,17 @@ namespace UnityVibeOS
             if (TryFloat(p, "duration", out var du)) { transition.duration = du; changed.Add("duration"); }
             if (TryFloat(p, "offset", out var off)) { transition.offset = off; changed.Add("offset"); }
 
-            if (p.TryGetValue("conditions", out var condRaw) && condRaw is List<object> condList)
+            if (conditions != null)
             {
                 foreach (var c in new List<AnimatorCondition>(transition.conditions))
                     transition.RemoveCondition(c);
-                foreach (var item in condList)
-                {
-                    if (!(item is Dictionary<string, object> cd)) continue;
-                    string paramName = cd.TryGetValue("parameter", out var pn) ? pn?.ToString() : null;
-                    string modeStr = cd.TryGetValue("mode", out var mo) ? mo?.ToString() : null;
-                    float threshold = cd.TryGetValue("threshold", out var th) && th != null ? (float)Convert.ToDouble(th) : 0f;
-                    if (string.IsNullOrEmpty(paramName) || string.IsNullOrEmpty(modeStr))
-                        throw Invalid("Each condition needs 'parameter' and 'mode'.");
-                    if (!Enum.TryParse<AnimatorConditionMode>(modeStr, true, out var mode))
-                        throw Invalid($"Invalid condition mode '{modeStr}'. Use If/IfNot/Greater/Less/Equals/NotEqual.");
-                    transition.AddCondition(mode, threshold, paramName);
-                }
+                foreach (var c in conditions)
+                    transition.AddCondition(c.mode, c.threshold, c.parameter);
                 changed.Add("conditions");
             }
 
             EditorUtility.SetDirty(controller);
-            AssetDatabase.SaveAssets();
+            AssetDatabase.SaveAssetIfDirty(controller);
 
             return new Dictionary<string, object>
             {
@@ -147,6 +138,26 @@ namespace UnityVibeOS
                 { "target", AssetDatabase.GetAssetPath(controller) },
                 { "undoable", false }
             };
+        }
+
+        /// <summary>The requested conditions, or null when the call leaves them alone.</summary>
+        static List<AnimatorCondition> ParseConditions(IDictionary<string, object> p)
+        {
+            if (!p.TryGetValue("conditions", out var raw) || !(raw is List<object> list)) return null;
+            var result = new List<AnimatorCondition>();
+            foreach (var item in list)
+            {
+                if (!(item is Dictionary<string, object> cd)) continue;
+                string paramName = cd.TryGetValue("parameter", out var pn) ? pn?.ToString() : null;
+                string modeStr = cd.TryGetValue("mode", out var mo) ? mo?.ToString() : null;
+                float threshold = cd.TryGetValue("threshold", out var th) && th != null ? (float)Convert.ToDouble(th) : 0f;
+                if (string.IsNullOrEmpty(paramName) || string.IsNullOrEmpty(modeStr))
+                    throw Invalid("Each condition needs 'parameter' and 'mode'.");
+                if (!Enum.TryParse<AnimatorConditionMode>(modeStr, true, out var mode))
+                    throw Invalid($"Invalid condition mode '{modeStr}'. Use If/IfNot/Greater/Less/Equals/NotEqual.");
+                result.Add(new AnimatorCondition { mode = mode, threshold = threshold, parameter = paramName });
+            }
+            return result;
         }
 
         // ---- runtime / graph readers ----
@@ -341,22 +352,11 @@ namespace UnityVibeOS
             string path = Str(p, "path");
             GameObject go = null;
             if (instanceId != 0) go = EditorCompat.IdToObject(instanceId) as GameObject;
-            if (go == null && !string.IsNullOrEmpty(path)) go = FindByPath(path);
+            if (go == null && !string.IsNullOrEmpty(path)) go = SceneInspector.FindByPath(path);
             if (go == null && instanceId == 0 && string.IsNullOrEmpty(path)) go = Selection.activeGameObject;
             if (go == null)
                 throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", "Target GameObject not found (provide instanceId or path, or select one).");
             return go;
-        }
-
-        static GameObject FindByPath(string path)
-        {
-            foreach (var go in Resources.FindObjectsOfTypeAll<GameObject>())
-            {
-                if (go == null || !go.scene.IsValid()) continue;
-                if ((go.hideFlags & HideFlags.HideAndDontSave) != 0) continue;
-                if (SceneInspector.PathOf(go) == path) return go;
-            }
-            return null;
         }
 
         static int? IntOrNull(IDictionary<string, object> p, string key)

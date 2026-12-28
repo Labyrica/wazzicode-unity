@@ -32,7 +32,7 @@ namespace UnityVibeOS
             }
             if (comp == null) throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", $"Component '{componentName}' not found on '{go.name}'.");
 
-            var so = new SerializedObject(comp);
+            using var so = new SerializedObject(comp);
             var prop = so.FindProperty(field);
             if (prop == null) throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", $"Field '{field}' not found on '{componentName}'.");
 
@@ -65,11 +65,12 @@ namespace UnityVibeOS
             }
             if (type == null) throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", $"Component type '{componentName}' not found.");
 
-            var added = Undo.AddComponent(go, type);
+            if (Undo.AddComponent(go, type) == null)
+                throw Invalid($"Unity did not add '{componentName}' to '{go.name}'. The Console says why.");
             string dirtied = MarkDirty(go);
             return new Dictionary<string, object>
             {
-                { "applied", added != null },
+                { "applied", true },
                 { "summary", $"Added {componentName} to {SceneInspector.PathOf(go)}" },
                 { "target", SceneInspector.PathOf(go) },
                 { "sceneDirtied", dirtied },
@@ -79,10 +80,11 @@ namespace UnityVibeOS
 
         public static IDictionary<string, object> CreateGameObject(IDictionary<string, object> p)
         {
+            RequireEditMode();
             string name = Str(p, "name");
             if (string.IsNullOrEmpty(name)) name = "GameObject";
             string primitive = Str(p, "primitive"); // optional: Cube/Sphere/etc.
-            string parentPath = Str(p, "parentPath");
+            var parent = ParentForNew(p);
 
             GameObject go;
             if (!string.IsNullOrEmpty(primitive) && Enum.TryParse<PrimitiveType>(primitive, true, out var pt))
@@ -95,36 +97,41 @@ namespace UnityVibeOS
                 go = new GameObject(name);
             }
 
-            if (!string.IsNullOrEmpty(parentPath))
-            {
-                var parent = FindByPath(parentPath);
-                if (parent == null)
-                {
-                    UnityEngine.Object.DestroyImmediate(go);
-                    throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", $"Parent '{parentPath}' not found.");
-                }
-                go.transform.SetParent(parent.transform, false);
-            }
-
+            if (parent != null) go.transform.SetParent(parent.transform, false);
             Undo.RegisterCreatedObjectUndo(go, $"UnityVibeOS create {name}");
             string dirtied = MarkDirty(go);
             return new Dictionary<string, object>
             {
                 { "applied", true },
-                { "summary", $"Created GameObject '{name}'" },
+                { "summary", $"Created GameObject '{name}' in {SceneInspector.PlaceOf(go)}" },
                 { "createdPath", SceneInspector.PathOf(go) },
+                { "instanceId", go.GetInstanceID() },
                 { "sceneDirtied", dirtied },
                 { "undoable", true }
             };
+        }
+
+        /// <summary>The parent a new object gets: the wanted one, else the root of an open prefab, else none.</summary>
+        internal static GameObject ParentForNew(IDictionary<string, object> p)
+        {
+            int id = Int(p, "parentInstanceId", 0);
+            string path = Str(p, "parentPath");
+            if (id == 0 && string.IsNullOrEmpty(path)) return SceneInspector.OpenPrefabRoot();
+            var parent = id != 0 ? EditorCompat.IdToObject(id) as GameObject : SceneInspector.FindByPath(path);
+            if (parent == null || !parent.scene.IsValid())
+                throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", $"Parent '{(id != 0 ? id.ToString() : path)}' not found.");
+            return parent;
         }
 
         public static IDictionary<string, object> DeleteGameObject(IDictionary<string, object> p)
         {
             var go = RequireTarget(p);
             string path = SceneInspector.PathOf(go);
+            if (go == SceneInspector.OpenPrefabRoot()) throw Invalid($"'{path}' is the root of the open prefab, which a prefab cannot be without. unity_delete_asset deletes the prefab.");
             // Capture the dirtied scene before the object (and its scene reference) is destroyed.
             string dirtied = MarkDirty(go);
             Undo.DestroyObjectImmediate(go);
+            if (go != null) throw Invalid($"Unity did not delete '{path}'. The Console says why.");
             return new Dictionary<string, object>
             {
                 { "applied", true },
@@ -146,6 +153,8 @@ namespace UnityVibeOS
 
             string path = SceneInspector.PathOf(go);
             Undo.DestroyObjectImmediate(comp);
+            if (comp != null)
+                throw Invalid($"Unity did not remove '{componentName}' from '{path}', usually because another component requires it. The Console says why.");
             string dirtied = MarkDirty(go);
             return new Dictionary<string, object>
             {
@@ -173,6 +182,9 @@ namespace UnityVibeOS
             else
             {
                 var active = SceneManager.GetActiveScene();
+                // SaveScene would open a save dialog here and block the Editor until someone answers it.
+                if (string.IsNullOrEmpty(active.path))
+                    throw Invalid("The active scene has never been saved, so it has no path yet. Ask the user to save it once, or call EditorSceneManager.SaveScene(scene, path) through unity_execute_code.");
                 saved = EditorSceneManager.SaveScene(active);
                 savedPath = active.path;
             }
@@ -193,7 +205,7 @@ namespace UnityVibeOS
             if (string.IsNullOrEmpty(field)) throw Invalid("Missing 'field'.");
 
             var comp = FindComponent(go, componentName);
-            var so = new SerializedObject(comp);
+            using var so = new SerializedObject(comp);
             var prop = so.FindProperty(field);
             if (prop == null) throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", $"Field '{field}' not found on '{componentName}'.");
             if (prop.propertyType != SerializedPropertyType.ObjectReference)
@@ -201,13 +213,11 @@ namespace UnityVibeOS
 
             var source = ResolveSource(p);
             Undo.RecordObject(comp, $"UnityVibeOS assign {componentName}.{field}");
-            prop.objectReferenceValue = source;
+            SetReference(prop, source);
             so.ApplyModifiedProperties();
 
-            // Unity silently drops type-incompatible references; verify with a fresh read.
-            var verify = new SerializedObject(comp).FindProperty(field);
-            if (source != null && (verify == null || verify.objectReferenceValue == null))
-                throw Invalid($"Type mismatch: '{source.GetType().Name}' is not assignable to '{componentName}.{field}'.");
+            so.Update();
+            if (prop.objectReferenceValue == null) throw TypeMismatch(prop, source);
 
             EditorUtility.SetDirty(comp);
             string dirtied = MarkDirty(go);
@@ -233,6 +243,7 @@ namespace UnityVibeOS
             if (string.IsNullOrEmpty(method)) throw Invalid("Missing 'method' (the handler method to call).");
 
             var handler = ResolveHandler(p, buttonGo);
+            SceneInspector.RequireSamePlace(button, handler);
             var methodInfo = handler.GetType().GetMethod(method, BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
             if (methodInfo == null || methodInfo.ReturnType != typeof(void))
                 throw Invalid($"No public void {method}() on '{handler.GetType().Name}'.");
@@ -244,6 +255,7 @@ namespace UnityVibeOS
             var action = (UnityEngine.Events.UnityAction)Delegate.CreateDelegate(typeof(UnityEngine.Events.UnityAction), handler, methodInfo);
             Undo.RecordObject(button, $"UnityVibeOS wire Button.onClick -> {method}");
             UnityEditor.Events.UnityEventTools.AddPersistentListener(onClick, action);
+            PrefabUtility.RecordPrefabInstancePropertyModifications(button);
             EditorUtility.SetDirty(button);
             string dirtied = MarkDirty(buttonGo);
             return EditOk(
@@ -276,6 +288,8 @@ namespace UnityVibeOS
             }
             if (changed.Count == 0) throw Invalid("Nothing to set: provide position, rotation and/or scale.");
 
+            // Without this the change to a prefab instance is gone once the scene is reopened.
+            PrefabUtility.RecordPrefabInstancePropertyModifications(t);
             EditorUtility.SetDirty(t);
             string dirtied = MarkDirty(go);
             return EditOk(
@@ -300,26 +314,40 @@ namespace UnityVibeOS
                 string parentPath = Str(p, "newParentPath");
                 if (!string.IsNullOrEmpty(parentPath))
                 {
-                    var parentGo = FindByPath(parentPath);
+                    var parentGo = SceneInspector.FindByPath(parentPath);
                     if (parentGo == null) throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", $"New parent '{parentPath}' not found.");
                     newParent = parentGo.transform;
                 }
-                // else: no parent given → move to scene root.
+                else
+                {
+                    // No parent given: the scene root, or the root of the prefab the object is in.
+                    var prefab = SceneInspector.OpenPrefabRoot();
+                    if (prefab != null && go.scene == prefab.scene) newParent = prefab.transform;
+                }
             }
 
             if (newParent != null && (newParent == go.transform || newParent.IsChildOf(go.transform)))
                 throw Invalid("Cannot reparent an object under itself or one of its descendants.");
+            if (newParent != null) SceneInspector.RequireSamePlace(go, newParent);
 
             bool worldPositionStays = !p.ContainsKey("worldPositionStays") || Convert.ToBoolean(p["worldPositionStays"]);
             // 4-arg overload (Unity 2020.2+) registers the parent change for Undo while honouring
             // whether the world transform is preserved.
             Undo.SetTransformParent(go.transform, newParent, worldPositionStays, "UnityVibeOS reparent");
+            if (go.transform.parent != newParent)
+                throw Invalid($"Unity did not move '{go.name}', usually because it is part of a prefab instance. The Console says why.");
 
             if (p.TryGetValue("siblingIndex", out var siv) && siv != null)
             {
                 int idx = (int)Convert.ToInt64(siv);
-                Undo.RecordObject(go.transform, "UnityVibeOS sibling index");
+#if UNITY_2023_2_OR_NEWER
+                Undo.SetSiblingIndex(go.transform, idx, "UnityVibeOS reparent");
+#else
+                // The order belongs to the parent, so recording the child only has to do for scene roots.
+                if (newParent != null) Undo.RegisterChildrenOrderUndo(newParent, "UnityVibeOS reparent");
+                else Undo.RecordObject(go.transform, "UnityVibeOS reparent");
                 go.transform.SetSiblingIndex(idx);
+#endif
             }
 
             string dirtied = MarkDirty(go);
@@ -371,7 +399,7 @@ namespace UnityVibeOS
             string sourcePath = Str(p, "sourcePath");
             if (!string.IsNullOrEmpty(sourcePath))
             {
-                var srcGo = FindByPath(sourcePath);
+                var srcGo = SceneInspector.FindByPath(sourcePath);
                 if (srcGo == null) throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", $"Scene object '{sourcePath}' not found.");
                 return MaybeComponent(p, srcGo, srcGo);
             }
@@ -394,7 +422,7 @@ namespace UnityVibeOS
                 if (o is GameObject g) fallback = g;
             }
             string handlerPath = Str(p, "handlerPath");
-            GameObject go = !string.IsNullOrEmpty(handlerPath) ? FindByPath(handlerPath) : fallback;
+            GameObject go = !string.IsNullOrEmpty(handlerPath) ? SceneInspector.FindByPath(handlerPath) : fallback;
             if (go == null) throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", "Handler object not found.");
             string handlerComponent = Str(p, "handlerComponent");
             if (string.IsNullOrEmpty(handlerComponent))
@@ -416,25 +444,26 @@ namespace UnityVibeOS
             string path = Str(p, "path");
             GameObject go = null;
             if (instanceId != 0) go = EditorCompat.IdToObject(instanceId) as GameObject;
-            if (go == null && !string.IsNullOrEmpty(path)) go = FindByPath(path);
+            if (go == null && !string.IsNullOrEmpty(path)) go = SceneInspector.FindByPath(path);
             if (go == null && instanceId == 0 && string.IsNullOrEmpty(path))
             {
                 go = Selection.activeGameObject; // fall back to current selection
             }
             if (go == null)
                 throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", "Target GameObject not found (provide instanceId or path, or select one).");
+            if (go.scene.IsValid()) RequireEditMode();
             return go;
         }
 
-        static GameObject FindByPath(string path)
+        /// <summary>
+        /// Refuses scene edits in play mode up front. MarkSceneDirty throws there, so the edit would
+        /// be reported as failed after it had been made.
+        /// </summary>
+        internal static void RequireEditMode()
         {
-            foreach (var go in Resources.FindObjectsOfTypeAll<GameObject>())
-            {
-                if (go == null || !go.scene.IsValid()) continue;
-                if ((go.hideFlags & HideFlags.HideAndDontSave) != 0) continue;
-                if (SceneInspector.PathOf(go) == path) return go;
-            }
-            return null;
+            SceneNavigator.RequireNoTestRun();
+            if (EditorApplication.isPlaying)
+                throw Invalid("Scene edits need edit mode, because Unity discards them when play mode ends. Exit play mode first, or use unity_set_runtime_field for a temporary change.");
         }
 
         static string MarkDirty(GameObject go)
@@ -453,7 +482,7 @@ namespace UnityVibeOS
             {
                 case SerializedPropertyType.Integer:
                     RequireScalar(value, prop);
-                    prop.intValue = (int)Convert.ToInt64(value);
+                    prop.longValue = Convert.ToInt64(value);
                     break;
                 case SerializedPropertyType.Boolean:
                     RequireScalar(value, prop);
@@ -461,7 +490,7 @@ namespace UnityVibeOS
                     break;
                 case SerializedPropertyType.Float:
                     RequireScalar(value, prop);
-                    prop.floatValue = (float)Convert.ToDouble(value);
+                    prop.doubleValue = Convert.ToDouble(value);
                     break;
                 case SerializedPropertyType.String:
                     RequireScalar(value, prop);
@@ -495,7 +524,7 @@ namespace UnityVibeOS
                         HasComp(value, "a", 3) ? C(value, "a", 3) : 1f);
                     break;
                 case SerializedPropertyType.ObjectReference:
-                    prop.objectReferenceValue = ResolveObjectReference(value);
+                    SetReference(prop, ResolveObjectReference(value));
                     break;
                 case SerializedPropertyType.Quaternion:
                     RequireVectorValue(value, prop, "{x,y,z,w} or {x,y,z} euler");
@@ -601,6 +630,18 @@ namespace UnityVibeOS
             return layer;
         }
 
+        // Unity turns a reference of the wrong type into null without an error, which would clear the
+        // field and still look like a success.
+        static void SetReference(SerializedProperty prop, UnityEngine.Object value)
+        {
+            SceneInspector.RequireSamePlace(prop.serializedObject.targetObject, value);
+            prop.objectReferenceValue = value;
+            if (value != null && prop.objectReferenceValue == null) throw TypeMismatch(prop, value);
+        }
+
+        static BridgeRouter.HandlerError TypeMismatch(SerializedProperty prop, UnityEngine.Object value)
+            => Invalid($"Type mismatch: '{value.GetType().Name}' is not assignable to '{prop.propertyPath}' ({prop.type}).");
+
         static UnityEngine.Object ResolveObjectReference(object value)
         {
             if (value == null) return null;
@@ -608,6 +649,13 @@ namespace UnityVibeOS
             {
                 string path = d.TryGetValue("path", out var pv) ? pv?.ToString() : null;
                 string guid = d.TryGetValue("guid", out var gv) ? gv?.ToString() : null;
+                int id = Int(d, "instanceId", 0);
+                if (id != 0)
+                {
+                    var obj = EditorCompat.IdToObject(id);
+                    if (obj == null) throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", $"No object with instanceId {id}.");
+                    return obj;
+                }
                 if (string.IsNullOrEmpty(path) && !string.IsNullOrEmpty(guid)) path = AssetDatabase.GUIDToAssetPath(guid);
                 if (!string.IsNullOrEmpty(path) && path.StartsWith("Assets/"))
                 {
@@ -617,12 +665,12 @@ namespace UnityVibeOS
                 }
                 if (!string.IsNullOrEmpty(path))
                 {
-                    var sceneGo = FindByPath(path);
+                    var sceneGo = SceneInspector.FindByPath(path);
                     if (sceneGo == null) throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", $"Scene object '{path}' not found.");
                     return sceneGo;
                 }
             }
-            throw Invalid("Object reference must be {path|guid} for an asset, or {path} for a scene object.");
+            throw Invalid("Object reference must be {path|guid} for an asset, or {path|instanceId} for a scene object.");
         }
 
         static float F(object value, string key)

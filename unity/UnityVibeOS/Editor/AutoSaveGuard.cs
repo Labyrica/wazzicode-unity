@@ -16,7 +16,7 @@ namespace UnityVibeOS
     /// recompile) or entering play mode happens while scenes are dirty, the Editor
     /// pops a blocking modal that no MCP tool can dismiss — halting any automated
     /// loop driving the bridge. This guard silently persists dirty scenes just
-    /// before those transitions so the modal never appears.
+    /// before those transitions, and before a test run, so the modal never appears.
     ///
     /// Gated to autonomous sessions: active only when .unity-vibe/config.json has
     /// safetyMode == "autopilot", or "autoSaveBeforeReload": true is set explicitly.
@@ -42,7 +42,7 @@ namespace UnityVibeOS
                 SaveDirtyScenesIfAuto();
         }
 
-        static void SaveDirtyScenesIfAuto()
+        public static void SaveDirtyScenesIfAuto()
         {
             try
             {
@@ -58,7 +58,7 @@ namespace UnityVibeOS
                     }
                 }
                 if (saved > 0)
-                    Debug.Log($"[UnityVibeOS] Auto-saved {saved} dirty scene(s) before reload/play to avoid a blocking save dialog (autopilot).");
+                    Debug.Log($"[UnityVibeOS] Auto-saved {saved} dirty scene(s) before a reload, play mode or tests to avoid a blocking save dialog (autopilot).");
             }
             catch (Exception e)
             {

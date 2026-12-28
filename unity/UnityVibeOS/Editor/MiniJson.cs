@@ -111,8 +111,13 @@ namespace UnityVibeOS
         static void EncodeString(string s, StringBuilder sb)
         {
             sb.Append('"');
-            foreach (char c in s)
+            int plain = 0; // start of the stretch not copied yet; copying whole stretches is what keeps screenshots cheap
+            for (int i = 0; i < s.Length; i++)
             {
+                char c = s[i];
+                if (c >= 0x20 && c != '"' && c != '\\') continue;
+                sb.Append(s, plain, i - plain);
+                plain = i + 1;
                 switch (c)
                 {
                     case '"': sb.Append("\\\""); break;
@@ -122,18 +127,10 @@ namespace UnityVibeOS
                     case '\n': sb.Append("\\n"); break;
                     case '\r': sb.Append("\\r"); break;
                     case '\t': sb.Append("\\t"); break;
-                    default:
-                        if (c < 0x20)
-                        {
-                            sb.Append("\\u").Append(((int)c).ToString("X4", CultureInfo.InvariantCulture));
-                        }
-                        else
-                        {
-                            sb.Append(c);
-                        }
-                        break;
+                    default: sb.Append("\\u").Append(((int)c).ToString("X4", CultureInfo.InvariantCulture)); break;
                 }
             }
+            sb.Append(s, plain, s.Length - plain);
             sb.Append('"');
         }
 
@@ -141,8 +138,12 @@ namespace UnityVibeOS
 
         sealed class Parser
         {
+            // A stack overflow cannot be caught and would take the whole Editor down.
+            const int MaxDepth = 256;
+
             readonly string s;
             int i;
+            int depth;
             public Parser(string s) { this.s = s; this.i = 0; }
 
             public object ParseValue()
@@ -150,8 +151,13 @@ namespace UnityVibeOS
                 SkipWs();
                 if (i >= s.Length) throw new FormatException("Unexpected end of JSON");
                 char c = s[i];
-                if (c == '{') return ParseObject();
-                if (c == '[') return ParseArray();
+                if (c == '{' || c == '[')
+                {
+                    if (++depth > MaxDepth) throw new FormatException($"Nested deeper than {MaxDepth} levels at {i}");
+                    object container = c == '{' ? (object)ParseObject() : ParseArray();
+                    depth--;
+                    return container;
+                }
                 if (c == '"') return ParseString();
                 if (c == 't' || c == 'f') return ParseBool();
                 if (c == 'n') return ParseNull();
@@ -206,8 +212,10 @@ namespace UnityVibeOS
             string ParseString()
             {
                 if (s[i] != '"') throw new FormatException($"Expected string at {i}");
-                i++;
-                var sb = new StringBuilder();
+                int start = ++i;
+                while (i < s.Length && s[i] != '"' && s[i] != '\\') i++;
+                if (i < s.Length && s[i] == '"') return s.Substring(start, i++ - start); // no escapes: most strings
+                var sb = new StringBuilder(s, start, i - start, Math.Max(16, 2 * (i - start)));
                 while (i < s.Length)
                 {
                     char c = s[i++];
@@ -245,14 +253,14 @@ namespace UnityVibeOS
 
             bool ParseBool()
             {
-                if (s.Length - i >= 4 && s.Substring(i, 4) == "true") { i += 4; return true; }
-                if (s.Length - i >= 5 && s.Substring(i, 5) == "false") { i += 5; return false; }
+                if (string.CompareOrdinal(s, i, "true", 0, 4) == 0) { i += 4; return true; }
+                if (string.CompareOrdinal(s, i, "false", 0, 5) == 0) { i += 5; return false; }
                 throw new FormatException($"Bad bool at {i}");
             }
 
             object ParseNull()
             {
-                if (s.Length - i >= 4 && s.Substring(i, 4) == "null") { i += 4; return null; }
+                if (string.CompareOrdinal(s, i, "null", 0, 4) == 0) { i += 4; return null; }
                 throw new FormatException($"Bad null at {i}");
             }
 

@@ -3,10 +3,12 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEditor;
+using UnityEditor.MPE;
 using UnityEngine;
 using static UnityVibeOS.BridgeParams;
 
@@ -38,6 +40,8 @@ namespace UnityVibeOS
 
         static BridgeServer()
         {
+            if (IsHelperProcess) return;
+
             // Built-in long-poll waits. These settle against EditorStateMirror (thread-safe),
             // so the HTTP thread never touches Unity APIs while waiting.
             RegisterAwait("compile.await", _ => !EditorStateMirror.IsCompiling, "compile.status");
@@ -49,6 +53,8 @@ namespace UnityVibeOS
             }, "playmode.status");
             RegisterAwait("playmode.step", _ => PlayModeControl.StepsRemaining == 0, "playmode.stepStatus", beginMethod: "playmode.beginStep");
             RegisterAwait("capture.frames", _ => !FrameCapture.IsCapturing, "capture.framesStatus", beginMethod: "capture.beginFrames");
+            RegisterAwait("input.simulate", InputSimulator.IsSettled, "input.simulateStatus", beginMethod: "input.beginSimulate");
+            RegisterAwait("prefab.open", _ => PrefabStageBridge.IsFramed, "prefab.openStatus", beginMethod: "prefab.beginOpen");
 
             // On domain reload we only tear down the socket — the discovery file stays so the
             // client knows a bridge exists here and treats the gap as UNITY_RELOADING, not a
@@ -64,6 +70,11 @@ namespace UnityVibeOS
             EditorApplication.delayCall += TryStart;
         }
 
+        // Unity imports assets and runs the standalone profiler in processes of their own, which load this
+        // package as well. A bridge in there would take the Editor's port or discovery file, and tool calls
+        // would reach a process that has no scenes open.
+        static bool IsHelperProcess => AssetDatabase.IsAssetImportWorkerProcess() || ProcessService.level == ProcessLevel.Secondary;
+
         static void TryStart()
         {
             try { Start(); }
@@ -73,6 +84,13 @@ namespace UnityVibeOS
         public static void Start()
         {
             if (IsRunning) return;
+            // HTTP threads use these classes, and the first thread to use a class runs its static constructor.
+            // Theirs call Unity, so that has to be the main thread: anywhere else they throw, and the class
+            // stays broken until the next reload.
+            RuntimeHelpers.RunClassConstructor(typeof(EditorStateMirror).TypeHandle);
+            RuntimeHelpers.RunClassConstructor(typeof(MainThreadDispatcher).TypeHandle);
+            RuntimeHelpers.RunClassConstructor(typeof(BackgroundKeepAlive).TypeHandle);
+            string projectPath = ProjectInfo.ProjectPath;
             // Resolve the port: explicit override (env) first, then probe upward from the
             // default so a second Editor instance falls back cleanly instead of colliding.
             int requested = ResolvePreferredPort();
@@ -93,12 +111,13 @@ namespace UnityVibeOS
                     StartedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                     ServeTask = Task.Run(() => AcceptLoop(listener, cts.Token));
                     WriteDiscovery();
-                    Debug.Log($"[UnityVibeOS] bridge listening on {prefix} (project {ProjectInfo.ProjectPath})");
+                    Debug.Log($"[UnityVibeOS] bridge listening on {prefix} (project {projectPath})");
                     return;
                 }
-                catch (HttpListenerException)
+                catch (Exception e) when (e is HttpListenerException || e is System.Net.Sockets.SocketException)
                 {
-                    // Port busy (another Editor / leftover socket) — try the next one.
+                    // Port busy (another Editor / leftover socket) — try the next one. Unity's Mono
+                    // reports it as a SocketException.
                     ReleaseAttempt(listener, cts);
                     continue;
                 }
@@ -168,6 +187,9 @@ namespace UnityVibeOS
 
         static void StopForReload()
         {
+            // Let the answers of calls that already ran get out first. A cut one arrives empty or not at
+            // all, so a write that was applied would be reported as failed and then be repeated.
+            SpinWait.SpinUntil(() => Volatile.Read(ref UnansweredCalls) == 0, 1000);
             StopCore(false);
         }
 
@@ -215,6 +237,7 @@ namespace UnityVibeOS
         /// <summary>
         /// Per-method main-thread budget. Most reads are sub-second, but test runs,
         /// play-mode transitions, and asset graph scans can legitimately take longer.
+        /// Each is 5 s below the client's own timeout (timeoutForMethod in httpClient.ts).
         /// </summary>
         static TimeSpan TimeoutFor(string method)
         {
@@ -232,6 +255,12 @@ namespace UnityVibeOS
                 case "test.run":
                 case "test.status":
                     return TimeSpan.FromSeconds(30);
+                case "script.create":
+                case "script.applyEdits":
+                case "script.applyStructuredEdits":
+                    return TimeSpan.FromSeconds(35);
+                case "code.execute":
+                    return TimeSpan.FromSeconds(55);
                 default:
                     return TimeSpan.FromSeconds(15);
             }
@@ -263,6 +292,14 @@ namespace UnityVibeOS
             try
             {
                 var path = ctx.Request.Url?.AbsolutePath ?? "/";
+                // Our clients never send Origin, browsers always do on cross-site requests. Without this
+                // check any web page the user visits could POST code.execute to this port.
+                var origin = ctx.Request.Headers["Origin"];
+                if (!string.IsNullOrEmpty(origin) && !(Uri.TryCreate(origin, UriKind.Absolute, out var from) && from.IsLoopback))
+                {
+                    WriteResponse(ctx, 403, MakeErrorEnvelope(null, "INVALID_ARGUMENT", "Requests from web pages are not accepted."));
+                    return;
+                }
                 if (ctx.Request.HttpMethod == "GET" && path == "/health")
                 {
                     // Served entirely off the HTTP thread from mirrored state, so it answers even
@@ -274,7 +311,8 @@ namespace UnityVibeOS
                         { "unityVersion", ProjectInfo.UnityVersion },
                         { "projectPath", ProjectInfo.ProjectPath },
                         { "uptimeMs", UptimeMs },
-                        { "editorTickAgeMs", EditorStateMirror.TickAgeMs },
+                        // A loop that is held up by one of our own calls is busy, not frozen.
+                        { "editorTickAgeMs", RunningCall != null ? 0 : EditorStateMirror.TickAgeMs },
                         { "keepAwakeEnabled", BackgroundKeepAlive.EnabledCached },
                         { "wasFocused", EditorStateMirror.WasFocused },
                         { "isCompiling", EditorStateMirror.IsCompiling },
@@ -303,10 +341,11 @@ namespace UnityVibeOS
                     return;
                 }
 
-                string body;
-                using (var sr = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding ?? Encoding.UTF8))
+                string body = await ReadBody(ctx.Request).ConfigureAwait(false);
+                if (body == null)
                 {
-                    body = await sr.ReadToEndAsync().ConfigureAwait(false);
+                    WriteResponse(ctx, 413, MakeErrorEnvelope(null, "INVALID_ARGUMENT", $"Request body exceeds {MaxBodyBytes / (1024 * 1024)} MB."));
+                    return;
                 }
 
                 Dictionary<string, object> req;
@@ -343,7 +382,17 @@ namespace UnityVibeOS
                     return;
                 }
 
-                DispatchAndRespond(ctx, id, method, p, start, null);
+                if (method == "reflect.query")
+                {
+                    // Pure System.Reflection, no Unity API: scanning every type here keeps it off the main
+                    // thread, and it answers even while Unity is busy.
+                    var query = new PendingCall(method, () => ReflectionBridge.Handle(p));
+                    query.Run();
+                    Respond(ctx, id, query, start, null);
+                    return;
+                }
+
+                await DispatchAndRespond(ctx, id, method, p, start, null).ConfigureAwait(false);
             }
             catch (ThreadAbortException)
             {
@@ -357,6 +406,30 @@ namespace UnityVibeOS
                     WriteResponse(ctx, 500, MakeErrorEnvelope(null, "INTERNAL_ERROR", e.Message));
                 }
                 catch { /* ignore */ }
+            }
+        }
+
+        const int MaxBodyBytes = 16 * 1024 * 1024;
+
+        /// <summary>The request body as text, or null when it exceeds <see cref="MaxBodyBytes"/>.</summary>
+        static async Task<string> ReadBody(HttpListenerRequest request)
+        {
+            using (var buffered = new MemoryStream())
+            {
+                var chunk = new byte[16 * 1024];
+                bool tooLarge = false;
+                int read;
+                while ((read = await request.InputStream.ReadAsync(chunk, 0, chunk.Length).ConfigureAwait(false)) > 0)
+                {
+                    // Read on without keeping it: a client that is still sending would only see a cut connection.
+                    tooLarge |= buffered.Length + read > MaxBodyBytes;
+                    if (!tooLarge) buffered.Write(chunk, 0, read);
+                }
+                if (tooLarge) return null;
+                buffered.Position = 0;
+                // JSON is UTF-8. Mono's ContentEncoding ignores the charset and returns the OS default, which
+                // is ASCII when macOS starts the Editor outside a UTF-8 shell and an ANSI page on Windows.
+                using (var sr = new StreamReader(buffered, Encoding.UTF8)) return sr.ReadToEnd();
             }
         }
 
@@ -401,16 +474,13 @@ namespace UnityVibeOS
             if (spec.BeginMethod != null)
             {
                 // Begin failures (e.g. PLAY_MODE_REQUIRED) short-circuit the wait.
-                if (!RunOnMainThread(spec.BeginMethod, p, out _, out var beginError, out var timedOutMethod))
+                var begin = await RunOnMainThread(spec.BeginMethod, p).ConfigureAwait(false);
+                if (!begin.IsFinished || begin.Error != null)
                 {
-                    WriteResponse(ctx, 504, MakeErrorEnvelope(id, "BRIDGE_TIMEOUT", $"Main-thread handler for '{timedOutMethod}' did not complete in time.{StallHint()}"));
+                    Respond(ctx, id, begin, start, null);
                     return;
                 }
-                if (beginError != null)
-                {
-                    RespondError(ctx, id, beginError, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - start);
-                    return;
-                }
+                begin.MarkAnswered(); // answered only after the wait, which a reload must not sit out
             }
 
             int requested = GetInt(p, "timeoutMs", MaxAwaitMs);
@@ -419,10 +489,11 @@ namespace UnityVibeOS
             while (!settled && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() < deadline)
             {
                 await Task.Delay(AwaitProbeMs).ConfigureAwait(false);
+                BackgroundPower.WakePump(); // what is waited for needs Editor updates to get anywhere
                 settled = Probe(spec, p);
             }
 
-            DispatchAndRespond(ctx, id, spec.StatusMethod, p, start, settled);
+            await DispatchAndRespond(ctx, id, spec.StatusMethod, p, start, settled).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -431,6 +502,8 @@ namespace UnityVibeOS
         /// </summary>
         static string StallHint()
         {
+            var running = RunningCall;
+            if (running != null) return $" Unity's main thread has been busy with '{running.Method}' for {(NowMs() - Interlocked.Read(ref RunningSince)) / 1000}s.";
             long ageMs = EditorStateMirror.TickAgeMs;
             if (ageMs < 5000) return "";
             if (!EditorStateMirror.WasFocused)
@@ -452,49 +525,125 @@ namespace UnityVibeOS
 
         // -------- main-thread dispatch + response --------
 
+        /// <summary>Extra time for a call that is already running when its budget ends. The client waits 5 s past the budget.</summary>
+        static readonly TimeSpan RunningGrace = TimeSpan.FromSeconds(4);
+
+        static int UnansweredCalls;
+        static volatile PendingCall RunningCall;
+        static long RunningSince;
+
         /// <summary>
-        /// Runs a router method on the main thread. Returns false only on main-thread timeout.
+        /// One handler call. Whoever stops waiting for it either withdraws it before it starts, so it
+        /// never runs, or knows that it is running and will still take effect.
         /// </summary>
-        static bool RunOnMainThread(string method, Dictionary<string, object> p, out object result, out Exception error, out string timedOutMethod)
+        sealed class PendingCall
         {
-            object r = null;
-            Exception captured = null;
-            var done = new ManualResetEventSlim(false);
-            MainThreadDispatcher.Enqueue(() =>
+            const int Queued = 0, Running = 1, Finished = 2, Withdrawn = 3, Abandoned = 4;
+
+            readonly Func<object> _handler;
+            readonly TaskCompletionSource<bool> _done =
+                new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int _state;
+
+            public PendingCall(string method, Func<object> handler)
             {
-                try { r = BridgeRouter.Dispatch(method, p); }
-                catch (Exception e) { captured = e; }
-                finally { done.Set(); }
-            });
-            timedOutMethod = method;
-            if (!done.Wait(TimeoutFor(method)))
-            {
-                result = null;
-                error = null;
-                return false;
+                Method = method;
+                _handler = handler;
             }
-            result = r;
-            error = captured;
-            return true;
+
+            public string Method { get; }
+            public object Result { get; private set; }
+            public Exception Error { get; private set; }
+            public Task Done => _done.Task;
+            public bool IsFinished => Volatile.Read(ref _state) == Finished;
+            public bool IsWithdrawn => Volatile.Read(ref _state) == Withdrawn;
+
+            bool Move(int from, int to) => Interlocked.CompareExchange(ref _state, to, from) == from;
+
+            public void Run()
+            {
+                if (!Move(Queued, Running)) return;
+                try { Result = _handler(); }
+                catch (Exception e) { Error = e; }
+                finally
+                {
+                    // Counted before the result is visible, so a reload in this very tick waits for the answer.
+                    Interlocked.Increment(ref UnansweredCalls);
+                    if (!Move(Running, Finished)) Interlocked.Decrement(ref UnansweredCalls);
+                    _done.TrySetResult(true);
+                }
+            }
+
+            public bool Withdraw() => Move(Queued, Withdrawn);
+            public void Abandon() => Move(Running, Abandoned);
+
+            /// <summary>Must follow every call exactly once, when its answer is out or no longer matters.</summary>
+            public void MarkAnswered()
+            {
+                if (IsFinished) Interlocked.Decrement(ref UnansweredCalls);
+            }
         }
 
-        static void DispatchAndRespond(HttpListenerContext ctx, string id, string method, Dictionary<string, object> p, long start, bool? settled)
+        /// <summary>
+        /// Runs a router method on the main thread without blocking an HTTP thread. The returned call
+        /// is finished, withdrawn (it never ran) or still running.
+        /// </summary>
+        static async Task<PendingCall> RunOnMainThread(string method, Dictionary<string, object> p)
         {
-            if (!RunOnMainThread(method, p, out var result, out var captured, out _))
+            var call = new PendingCall(method, () => BridgeRouter.Dispatch(method, p));
+            MainThreadDispatcher.Enqueue(() =>
             {
-                var budget = TimeoutFor(method);
-                WriteResponse(ctx, 504, MakeErrorEnvelope(id, "BRIDGE_TIMEOUT", $"Main-thread handler for '{method}' did not complete within {budget.TotalSeconds:0}s.{StallHint()}"));
-                return;
+                Interlocked.Exchange(ref RunningSince, NowMs());
+                RunningCall = call;
+                try { call.Run(); }
+                finally { RunningCall = null; }
+            });
+            if (!await FinishesWithin(call, TimeoutFor(method)).ConfigureAwait(false)
+                && !call.Withdraw()
+                && !await FinishesWithin(call, RunningGrace).ConfigureAwait(false))
+            {
+                call.Abandon();
+            }
+            return call;
+        }
+
+        static async Task<bool> FinishesWithin(PendingCall call, TimeSpan timeout)
+        {
+            using (var cts = new CancellationTokenSource())
+            {
+                var first = await Task.WhenAny(call.Done, Task.Delay(timeout, cts.Token)).ConfigureAwait(false);
+                cts.Cancel();
+                return first == call.Done;
+            }
+        }
+
+        static async Task DispatchAndRespond(HttpListenerContext ctx, string id, string method, Dictionary<string, object> p, long start, bool? settled)
+        {
+            var call = await RunOnMainThread(method, p).ConfigureAwait(false);
+            Respond(ctx, id, call, start, settled);
+        }
+
+        static void Respond(HttpListenerContext ctx, string id, PendingCall call, long start, bool? settled)
+        {
+            try { WriteResponse(ctx, call.IsFinished ? 200 : 504, MakeResponse(id, call, start, settled)); }
+            finally { call.MarkAnswered(); }
+        }
+
+        static string MakeResponse(string id, PendingCall call, long start, bool? settled)
+        {
+            string method = call.Method;
+            if (!call.IsFinished)
+            {
+                double budget = TimeoutFor(method).TotalSeconds;
+                return MakeErrorEnvelope(id, "BRIDGE_TIMEOUT", call.IsWithdrawn
+                    ? $"Main-thread handler for '{method}' did not start within {budget:0}s and was withdrawn, so it changed nothing.{StallHint()}"
+                    : $"Main-thread handler for '{method}' did not complete within {budget + RunningGrace.TotalSeconds:0}s and is still running. It cannot be cancelled and takes effect when it finishes, so check the current state before repeating it.");
             }
 
-            long durationMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - start;
+            long durationMs = NowMs() - start;
+            if (call.Error != null) return MakeFailure(id, call.Error, durationMs);
 
-            if (captured != null)
-            {
-                RespondError(ctx, id, captured, durationMs);
-                return;
-            }
-
+            var result = call.Result;
             if (settled.HasValue && result is IDictionary<string, object> dict)
             {
                 bool authoritativeSettled = settled.Value;
@@ -521,10 +670,10 @@ namespace UnityVibeOS
                     { "durationMs", durationMs }
                 }}
             };
-            WriteResponse(ctx, 200, MiniJson.Serialize(ok));
+            return MiniJson.Serialize(ok);
         }
 
-        static void RespondError(HttpListenerContext ctx, string id, Exception captured, long durationMs)
+        static string MakeFailure(string id, Exception captured, long durationMs)
         {
             string code = "INTERNAL_ERROR";
             IDictionary<string, object> details = null;
@@ -549,7 +698,7 @@ namespace UnityVibeOS
                     { "durationMs", durationMs }
                 }}
             };
-            WriteResponse(ctx, 200, MiniJson.Serialize(envelope));
+            return MiniJson.Serialize(envelope);
         }
 
         static string MakeErrorEnvelope(string id, string code, string message)
@@ -586,6 +735,10 @@ namespace UnityVibeOS
                     ctx.Response.OutputStream.Write(bytes, 0, bytes.Length);
                 }
             }
+            catch (Exception e) when (e is IOException || e is HttpListenerException || e is ObjectDisposedException)
+            {
+                // The client hung up, usually on its own timeout while the main thread was busy.
+            }
             catch (Exception e)
             {
                 Debug.LogWarning($"[UnityVibeOS] failed to write response: {e.Message}");
@@ -596,6 +749,8 @@ namespace UnityVibeOS
                 try { ctx.Response.Close(); } catch { /* ignore */ }
             }
         }
+
+        static long NowMs() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
         static string TryGetString(IDictionary<string, object> d, string k)
         {

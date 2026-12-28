@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
 using static UnityVibeOS.BridgeParams;
 
@@ -36,6 +37,10 @@ namespace UnityVibeOS
         {
             if (!EditorApplication.isPlaying && !EditorApplication.isPlayingOrWillChangePlaymode)
             {
+                SceneNavigator.RequireNoTestRun();
+                if (!EditorApplication.isCompiling) CompileWatcher.RequireNoErrors("Unity does not enter play mode");
+                var prefab = PrefabStageUtility.GetCurrentPrefabStage();
+                if (prefab != null) PrefabStageBridge.RequirePlayModeSupport(prefab.assetPath, "Close it first, with unity_save_prefab and closeAfter:true.");
                 EditorApplication.EnterPlaymode();
             }
             return Status();

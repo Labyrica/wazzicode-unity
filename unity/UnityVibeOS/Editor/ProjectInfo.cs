@@ -7,19 +7,20 @@ namespace UnityVibeOS
 {
     public static class ProjectInfo
     {
-        public static string UnityVersion => Application.unityVersion;
+        // Read once, on the main thread: HTTP threads need both for every response, and
+        // Application.dataPath is main-thread-only before Unity 2022.1.
+        public static string UnityVersion { get; } = Application.unityVersion;
 
         /// <summary>
         /// Project path = parent of the Assets folder.
         /// </summary>
-        public static string ProjectPath
+        public static string ProjectPath { get; } = ResolveProjectPath();
+
+        static string ResolveProjectPath()
         {
-            get
-            {
-                var dataPath = Application.dataPath;
-                if (string.IsNullOrEmpty(dataPath)) return "";
-                return Path.GetFullPath(Path.Combine(dataPath, ".."));
-            }
+            var dataPath = Application.dataPath;
+            if (string.IsNullOrEmpty(dataPath)) return "";
+            return Path.GetFullPath(Path.Combine(dataPath, ".."));
         }
 
         public static IDictionary<string, object> GetSummary()

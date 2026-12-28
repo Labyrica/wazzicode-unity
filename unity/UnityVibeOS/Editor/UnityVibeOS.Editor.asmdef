@@ -1,7 +1,9 @@
 {
   "name": "UnityVibeOS.Editor",
   "rootNamespace": "UnityVibeOS",
-  "references": [],
+  "references": [
+    "UnityVibeOS.Runtime"
+  ],
   "includePlatforms": [
     "Editor"
   ],

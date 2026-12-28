@@ -38,10 +38,10 @@ namespace UnityVibeOS
             if (p == null) return null;
             switch (p.propertyType)
             {
-                case SerializedPropertyType.Integer: return p.intValue;
+                case SerializedPropertyType.Integer: return p.longValue;
                 case SerializedPropertyType.Boolean: return p.boolValue;
                 case SerializedPropertyType.Float:
-                    return (double)p.floatValue;
+                    return p.doubleValue;
                 case SerializedPropertyType.String: return p.stringValue;
                 case SerializedPropertyType.Character: return ((char)p.intValue).ToString();
                 case SerializedPropertyType.Color:
@@ -54,9 +54,9 @@ namespace UnityVibeOS
                     return EncodeObjectReference(p);
                 case SerializedPropertyType.Enum:
                     {
-                        if (p.enumNames != null && p.enumValueIndex >= 0 && p.enumValueIndex < p.enumNames.Length)
-                            return p.enumNames[p.enumValueIndex];
-                        return p.intValue;
+                        var names = p.enumNames; // a new array on every access
+                        int index = p.enumValueIndex;
+                        return names != null && index >= 0 && index < names.Length ? names[index] : (object)p.intValue;
                     }
                 case SerializedPropertyType.Vector2:
                     return new Dictionary<string, object> { { "x", (double)p.vector2Value.x }, { "y", (double)p.vector2Value.y } };

@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using UnityEditor;
 using UnityEngine;
@@ -12,7 +13,7 @@ namespace UnityVibeOS
     /// frames arrive over wall-clock time and the editor loop must stay responsive throughout.
     ///
     /// Two acquisition paths, both writing into one persistent capture-sized RenderTexture:
-    /// - Play mode: a HideAndDontSave pump MonoBehaviour yields WaitForEndOfFrame, then
+    /// - Play mode: a coroutine on a HideAndDontSave object yields WaitForEndOfFrame, then
     ///   ScreenCapture.CaptureScreenshotIntoRenderTexture grabs the composited Game view
     ///   (post-processing and UI included) and Graphics.Blit downscales it.
     /// - Edit mode: there is no player loop and no coroutines, so EditorApplication.update renders
@@ -31,7 +32,7 @@ namespace UnityVibeOS
         {
             public int Index;
             public long TMs;
-            public string Hash;
+            public bool Changed;
             public string ImageBase64;
         }
 
@@ -57,6 +58,7 @@ namespace UnityVibeOS
         static RenderTexture _fullRT;
         static RenderTexture _captureRT;
         static Texture2D _readbackTex;
+        static byte[] _lastChanged;
         static GameObject _pumpGO;
         static bool _watchdogHooked;
 
@@ -78,6 +80,13 @@ namespace UnityVibeOS
             _quality = Mathf.Clamp(BridgeParams.GetInt(p, "quality", 70), 1, 100);
             _cameraPath = BridgeParams.Str(p, "cameraPath", null);
             _playMode = EditorApplication.isPlaying;
+            if (_playMode && EditorApplication.isPaused)
+            {
+                throw new BridgeRouter.HandlerError(
+                    "INVALID_ARGUMENT",
+                    "The game is paused, so nothing moves. Resume it with unity_configure_play_mode, or take a single picture with unity_capture_game_view."
+                );
+            }
 
             var camera = ResolveCamera();
             if (camera == null && !_playMode)
@@ -97,16 +106,24 @@ namespace UnityVibeOS
             _nextDueMs = _startedAtMs;
             _deadlineMs = _startedAtMs + (long)_targetFrames * _intervalMs + GraceMs;
             _useAsyncReadback = _playMode && SystemInfo.supportsAsyncGPUReadback;
+            _lastChanged = null;
 
-            try
+            // The pump object and the readback texture are DontSave, so nothing else frees them when a
+            // reload in mid-capture drops these static references.
+            AssemblyReloadEvents.beforeAssemblyReload -= Cleanup;
+            AssemblyReloadEvents.beforeAssemblyReload += Cleanup;
+            if (!_playMode)
             {
-                AllocateTargets();
-            }
-            catch (Exception)
-            {
-                // Nothing has been marked in-flight yet, so the long-poll simply never starts.
-                Cleanup();
-                throw;
+                try
+                {
+                    AllocateTargets();
+                }
+                catch (Exception)
+                {
+                    // Nothing has been marked in-flight yet, so the long-poll simply never starts.
+                    Cleanup();
+                    throw;
+                }
             }
             _capturing = true;
 
@@ -136,7 +153,7 @@ namespace UnityVibeOS
                     {
                         { "index", f.Index },
                         { "tMs", f.TMs },
-                        { "hash", f.Hash },
+                        { "changed", f.Changed },
                         { "imageBase64", f.ImageBase64 }
                     });
                 }
@@ -160,6 +177,7 @@ namespace UnityVibeOS
 
         static void AllocateTargets()
         {
+            if (_playMode) _height = Mathf.Max(8, Mathf.RoundToInt(_width * (float)Screen.height / Screen.width));
             // Allocated once per session and reused for every frame; releasing per frame would
             // thrash the GPU allocator at capture rates. The depth buffer is what makes the
             // edit-mode Camera.Render path depth-test correctly (Graphics.Blit ignores it).
@@ -177,7 +195,7 @@ namespace UnityVibeOS
             {
                 // CaptureScreenshotIntoRenderTexture requires a screen-sized target; the downscale
                 // to capture size happens in the Blit afterwards.
-                _fullRT = new RenderTexture(Mathf.Max(1, Screen.width), Mathf.Max(1, Screen.height), 0, RenderTextureFormat.ARGB32)
+                _fullRT = new RenderTexture(Screen.width, Screen.height, 0, RenderTextureFormat.ARGB32)
                 {
                     name = "__UVibeFrameCaptureFull__"
                 };
@@ -188,19 +206,33 @@ namespace UnityVibeOS
         static void StartPlayModePump()
         {
             _pumpGO = new GameObject("__UVibeFrameCapturePump__") { hideFlags = HideFlags.HideAndDontSave };
-            var pump = _pumpGO.AddComponent<FrameCapturePump>();
-            pump.StartCapture();
+            _pumpGO.AddComponent<CoroutineHost>().StartCoroutine(PumpPlayMode());
+        }
+
+        static IEnumerator PumpPlayMode()
+        {
+            while (WantsMoreFrames)
+            {
+                yield return new WaitForEndOfFrame();
+                long now = NowMs();
+                if (now < _nextDueMs) continue;
+                _nextDueMs = now + _intervalMs;
+                GrabPlayModeFrame();
+            }
         }
 
         /// <summary>
         /// Grabs one frame at the end of the current render. Play-mode only: WaitForEndOfFrame is
         /// what makes ScreenCapture read the fully composited Game view.
         /// </summary>
-        internal static void GrabPlayModeFrame()
+        static void GrabPlayModeFrame()
         {
             if (!_capturing || _requested >= _targetFrames) return;
             try
             {
+                // Screen is the Game view only at the end of a frame. Anywhere else it is the window the
+                // Editor works on, and the picture would fill just a part of the target.
+                if (_fullRT == null) AllocateTargets();
                 ScreenCapture.CaptureScreenshotIntoRenderTexture(_fullRT);
                 Graphics.Blit(_fullRT, _captureRT);
             }
@@ -317,11 +349,13 @@ namespace UnityVibeOS
             _readbackTex.LoadRawTextureData(rgba);
             _readbackTex.Apply(false, false);
             byte[] encoded = IsJpg(_format) ? _readbackTex.EncodeToJPG(_quality) : _readbackTex.EncodeToPNG();
+            bool changed = _lastChanged == null || Differs(_lastChanged, rgba);
+            if (changed) _lastChanged = rgba;
             Frames.Add(new Frame
             {
                 Index = index,
                 TMs = tMs,
-                Hash = AverageHash(rgba, _width, _height),
+                Changed = changed,
                 ImageBase64 = Convert.ToBase64String(encoded ?? Array.Empty<byte>())
             });
         }
@@ -364,8 +398,7 @@ namespace UnityVibeOS
             }
         }
 
-        internal static bool WantsMoreFrames => _capturing && _requested < _targetFrames;
-        internal static int IntervalMs => _intervalMs;
+        static bool WantsMoreFrames => _capturing && _requested < _targetFrames;
 
         static void Finish()
         {
@@ -375,6 +408,7 @@ namespace UnityVibeOS
 
         static void Cleanup()
         {
+            _lastChanged = null;
             if (_pumpGO != null)
             {
                 UnityEngine.Object.DestroyImmediate(_pumpGO);
@@ -461,51 +495,19 @@ namespace UnityVibeOS
         }
 
         /// <summary>
-        /// 8x8 grayscale average hash, returned as 16 hex chars. The client compares consecutive
-        /// hashes by Hamming distance to decide which frames are worth spending context on, so this
-        /// only has to be stable and cheap — not a rigorous perceptual metric.
+        /// Whether something visible moved. Rendering a still scene again gives nearly the same pixels, so a
+        /// small patch of clearly different ones is enough. Compared with the last frame that differed, not
+        /// the previous one, so that slow movement adds up.
         /// </summary>
-        static string AverageHash(byte[] rgba, int width, int height)
+        static bool Differs(byte[] a, byte[] b)
         {
-            var cells = new float[64];
-            for (int cy = 0; cy < 8; cy++)
+            int count = 0, enough = Mathf.Max(8, a.Length / 4 / 4000);
+            for (int i = 0; i < a.Length; i += 4)
             {
-                int y0 = cy * height / 8;
-                int y1 = Mathf.Max(y0 + 1, (cy + 1) * height / 8);
-                for (int cx = 0; cx < 8; cx++)
-                {
-                    int x0 = cx * width / 8;
-                    int x1 = Mathf.Max(x0 + 1, (cx + 1) * width / 8);
-                    double sum = 0;
-                    int count = 0;
-                    for (int y = y0; y < y1; y++)
-                    {
-                        int rowBase = y * width * 4;
-                        for (int x = x0; x < x1; x++)
-                        {
-                            int o = rowBase + x * 4;
-                            sum += 0.299 * rgba[o] + 0.587 * rgba[o + 1] + 0.114 * rgba[o + 2];
-                            count++;
-                        }
-                    }
-                    cells[cy * 8 + cx] = count > 0 ? (float)(sum / count) : 0f;
-                }
+                int difference = Math.Abs(a[i] - b[i]) + Math.Abs(a[i + 1] - b[i + 1]) + Math.Abs(a[i + 2] - b[i + 2]);
+                if (difference > 48 && ++count >= enough) return true;
             }
-            float mean = 0f;
-            for (int i = 0; i < 64; i++) mean += cells[i];
-            mean /= 64f;
-
-            var hex = new char[16];
-            for (int nibble = 0; nibble < 16; nibble++)
-            {
-                int value = 0;
-                for (int bit = 0; bit < 4; bit++)
-                {
-                    if (cells[nibble * 4 + bit] >= mean) value |= 1 << (3 - bit);
-                }
-                hex[nibble] = "0123456789abcdef"[value];
-            }
-            return new string(hex);
+            return false;
         }
     }
 }

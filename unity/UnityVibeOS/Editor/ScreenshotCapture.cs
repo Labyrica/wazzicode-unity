@@ -29,7 +29,7 @@ namespace UnityVibeOS
                 );
             }
             var bytes = RenderCameraToBytes(cam, width, height, format, quality);
-            return BuildResult("game_view", width, height, bytes, MimeFor(format), cam.name, "/" + GetCameraPath(cam));
+            return BuildResult("game_view", width, height, bytes, MimeFor(format), cam.name, SceneInspector.PathOf(cam.gameObject));
         }
 
         public static IDictionary<string, object> CaptureSceneView(int width, int height, string format, int quality)
@@ -50,6 +50,12 @@ namespace UnityVibeOS
                     "SceneView is open but its camera is not initialized. Hover over the scene view first."
                 );
             }
+            // The view moves its camera only when its window repaints, which a hidden window doesn't do.
+            cam.orthographic = sv.orthographic;
+            if (cam.orthographic) cam.orthographicSize = sv.size * Mathf.Max(1f, (float)height / width);
+            var position = sv.pivot + sv.rotation * new Vector3(0f, 0f, -sv.cameraDistance);
+            if (sv.in2DMode && position.z >= 0f) position.z = -(100f + cam.nearClipPlane);
+            cam.transform.SetPositionAndRotation(position, sv.rotation);
             var bytes = RenderCameraToBytes(cam, width, height, format, quality);
             return BuildResult("scene_view", width, height, bytes, MimeFor(format), "SceneView", "SceneView.lastActiveSceneView");
         }
@@ -182,17 +188,28 @@ namespace UnityVibeOS
             {
                 Graphics.Blit(src, rt);
                 RenderTexture.active = rt;
-                var tex = new Texture2D(width, height, TextureFormat.RGB24, false);
-                tex.ReadPixels(new Rect(0, 0, width, height), 0, 0);
-                tex.Apply(false, false);
-                var png = tex.EncodeToPNG();
-                UnityEngine.Object.DestroyImmediate(tex);
-                return png ?? Array.Empty<byte>();
+                return ReadBack(width, height, "png", 0);
             }
             finally
             {
                 RenderTexture.active = prevActive;
                 RenderTexture.ReleaseTemporary(rt);
+            }
+        }
+
+        /// <summary>Encodes the active RenderTexture.</summary>
+        static byte[] ReadBack(int width, int height, string format, int quality)
+        {
+            var tex = new Texture2D(width, height, TextureFormat.RGB24, false);
+            try
+            {
+                tex.ReadPixels(new Rect(0, 0, width, height), 0, 0);
+                tex.Apply(false, false);
+                return Encode(tex, format, quality) ?? Array.Empty<byte>();
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(tex);
             }
         }
 
@@ -262,12 +279,6 @@ namespace UnityVibeOS
             return best;
         }
 
-        static string GetCameraPath(Camera c)
-        {
-            if (c == null) return "";
-            return SceneInspector.PathOf(c.gameObject);
-        }
-
         static byte[] RenderCameraToBytes(Camera cam, int width, int height, string format, int quality)
         {
             var rt = RenderTexture.GetTemporary(width, height, 24, RenderTextureFormat.ARGB32);
@@ -279,12 +290,7 @@ namespace UnityVibeOS
                 cam.targetTexture = rt;
                 cam.Render();
                 RenderTexture.active = rt;
-                var tex = new Texture2D(width, height, TextureFormat.RGB24, false);
-                tex.ReadPixels(new Rect(0, 0, width, height), 0, 0);
-                tex.Apply(false, false);
-                var bytes = Encode(tex, format, quality);
-                UnityEngine.Object.DestroyImmediate(tex);
-                return bytes ?? Array.Empty<byte>();
+                return ReadBack(width, height, format, quality);
             }
             finally
             {
@@ -311,7 +317,7 @@ namespace UnityVibeOS
                 cam.farClipPlane = Mathf.Max(1000f, bounds.size.magnitude * 50f);
 
                 float radius = Mathf.Max(bounds.extents.magnitude, 0.5f);
-                float dist = radius * Mathf.Max(2.0f, paddingFactor);
+                float dist = radius * Mathf.Max(2.0f, paddingFactor) * Mathf.Max(1f, (float)height / width);
                 Vector3 dir = new Vector3(1f, 0.7f, -1f).normalized;
                 cam.transform.position = bounds.center + dir * dist;
                 cam.transform.LookAt(bounds.center);

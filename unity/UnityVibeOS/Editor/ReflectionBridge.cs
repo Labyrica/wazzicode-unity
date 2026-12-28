@@ -14,6 +14,7 @@ namespace UnityVibeOS
     ///   search    — find types whose name matches a query (scoped unity/project/packages/all).
     ///   get_type  — list a type's public members (methods/properties/fields), base type, interfaces.
     ///   get_member — full signatures (incl. overloads) of one member of a type.
+    /// Runs on an HTTP thread (see BridgeServer), so nothing here may touch a Unity API.
     /// </summary>
     public static class ReflectionBridge
     {
@@ -35,44 +36,41 @@ namespace UnityVibeOS
             string query = Str(p, "query");
             if (string.IsNullOrEmpty(query)) throw new BridgeRouter.HandlerError("INVALID_ARGUMENT", "search needs 'query'.");
             string scope = (Str(p, "scope") ?? "all").Trim().ToLowerInvariant();
-            int limit = GetInt(p, "limit", 50);
+            int limit = Limit(p, 50);
             bool exact = GetBool(p, "exact", false);
 
-            var hits = new List<object>();
-            bool truncated = false;
+            bool IsExact(Type t) => string.Equals(t.Name, query, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(t.FullName, query, StringComparison.OrdinalIgnoreCase);
+
+            var matches = new List<Type>();
             foreach (var asm in Assemblies(scope))
             {
-                Type[] types;
-                try { types = asm.GetTypes(); }
-                catch (ReflectionTypeLoadException e) { types = e.Types.Where(t => t != null).ToArray(); }
-                catch { continue; }
-                foreach (var t in types)
+                foreach (var t in TypesOf(asm))
                 {
-                    if (t == null || !t.IsPublic) continue;
-                    bool match = exact
-                        ? string.Equals(t.Name, query, StringComparison.OrdinalIgnoreCase) || string.Equals(t.FullName, query, StringComparison.OrdinalIgnoreCase)
-                        : (t.Name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0 || (t.FullName ?? "").IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0);
-                    if (!match) continue;
-                    if (hits.Count >= limit) { truncated = true; break; }
-                    hits.Add(new Dictionary<string, object>
-                    {
-                        { "name", t.Name },
-                        { "fullName", t.FullName },
-                        { "namespace", t.Namespace ?? "" },
-                        { "kind", KindOf(t) },
-                        { "assembly", asm.GetName().Name }
-                    });
+                    if (!t.IsPublic) continue;
+                    // FullName contains Name, so it is enough for the substring match.
+                    if (exact ? IsExact(t) : (t.FullName ?? t.Name).IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0) matches.Add(t);
                 }
-                if (truncated) break;
             }
             // Exact/short matches first, then alphabetical, so the obvious type floats to the top.
+            var hits = matches
+                .OrderBy(t => IsExact(t) ? 0 : 1).ThenBy(t => t.Name.Length).ThenBy(t => t.FullName, StringComparer.Ordinal)
+                .Take(limit)
+                .Select(t => (object)new Dictionary<string, object>
+                {
+                    { "name", t.Name },
+                    { "fullName", t.FullName },
+                    { "namespace", t.Namespace ?? "" },
+                    { "kind", KindOf(t) },
+                    { "assembly", t.Assembly.GetName().Name }
+                }).ToList();
             return new Dictionary<string, object>
             {
                 { "query", query },
                 { "scope", scope },
                 { "matchCount", hits.Count },
                 { "types", hits },
-                { "truncated", truncated }
+                { "truncated", matches.Count > hits.Count }
             };
         }
 
@@ -83,7 +81,7 @@ namespace UnityVibeOS
             var t = ResolveType(typeName);
             if (t == null) throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", $"No public type named '{typeName}' is loaded. Try unity_reflect search first.");
             bool includeInherited = GetBool(p, "includeInherited", false);
-            int limit = GetInt(p, "limit", 200);
+            int limit = Limit(p, 200);
             var flags = BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | (includeInherited ? BindingFlags.FlattenHierarchy : BindingFlags.DeclaredOnly);
 
             var methods = t.GetMethods(flags).Where(m => !m.IsSpecialName).Take(limit)
@@ -151,6 +149,20 @@ namespace UnityVibeOS
 
         // ---------- helpers ----------
 
+        /// <summary>The client sends 0 for "not given".</summary>
+        static int Limit(IDictionary<string, object> p, int def)
+        {
+            int limit = GetInt(p, "limit", def);
+            return limit > 0 ? limit : def;
+        }
+
+        static IEnumerable<Type> TypesOf(Assembly asm)
+        {
+            try { return asm.GetTypes(); }
+            catch (ReflectionTypeLoadException e) { return e.Types.Where(t => t != null); }
+            catch { return Type.EmptyTypes; }
+        }
+
         static IEnumerable<Assembly> Assemblies(string scope)
         {
             foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
@@ -173,22 +185,35 @@ namespace UnityVibeOS
             // Try fully-qualified first, then by simple/full name across all loaded assemblies.
             var direct = Type.GetType(name, false);
             if (direct != null) return direct;
+            // Only a type whose own name fits can match, and building every FullName is the slow part.
+            string ownName = name.Substring(name.LastIndexOfAny(new[] { '.', '+' }) + 1);
             Type byFull = null, bySimple = null;
             foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
             {
-                Type[] types;
-                try { types = asm.GetTypes(); }
-                catch (ReflectionTypeLoadException e) { types = e.Types.Where(t => t != null).ToArray(); }
-                catch { continue; }
-                foreach (var t in types)
+                foreach (var t in TypesOf(asm))
                 {
-                    if (t == null) continue;
+                    if (!string.Equals(t.Name, ownName, StringComparison.OrdinalIgnoreCase)) continue;
                     if (t.FullName == name) return t;
                     if (byFull == null && string.Equals(t.FullName, name, StringComparison.OrdinalIgnoreCase)) byFull = t;
-                    if (bySimple == null && string.Equals(t.Name, name, StringComparison.Ordinal) && t.IsPublic) bySimple = t;
+                    if (t.IsPublic && t.Name == name && (bySimple == null || NamespaceRank(t) < NamespaceRank(bySimple))) bySimple = t;
                 }
             }
             return byFull ?? bySimple;
+        }
+
+        /// <summary>
+        /// Which type a bare name means in a Unity script: 'Random' and 'Object' are UnityEngine's, not
+        /// System's, although mscorlib comes first in the assembly list.
+        /// </summary>
+        static int NamespaceRank(Type t)
+        {
+            switch (t.Namespace)
+            {
+                case null: return 0;
+                case "UnityEngine": return 1;
+                case "UnityEditor": return 2;
+                default: return 3;
+            }
         }
 
         static Dictionary<string, object> MethodSig(MethodInfo m)

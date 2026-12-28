@@ -113,7 +113,7 @@ namespace UnityVibeOS
                 {
                     int width = GetInt(p, "width", 768);
                     int height = GetInt(p, "height", 768);
-                    float padding = GetFloat(p, "paddingFactor", 3.5f);
+                    float padding = GetFloat(p, "paddingFactor", 4f);
                     string format = Str(p, "format", "png");
                     int quality = GetInt(p, "quality", 80);
                     return ScreenshotCapture.CaptureSelected(width, height, padding, format, quality);
@@ -192,21 +192,25 @@ namespace UnityVibeOS
                 case "scene.loadAdditive":
                     return SceneNavigator.LoadSceneAdditive(p);
 
-                case "prefab.open":
-                    return PrefabStageBridge.OpenPrefab(p);
+                case "prefab.beginOpen":
+                    return PrefabStageBridge.BeginOpen(p);
+                case "prefab.openStatus":
+                    return PrefabStageBridge.Status();
                 case "prefab.save":
                     return PrefabStageBridge.SavePrefab(p);
                 case "prefab.applyInstance":
                     return PrefabStageBridge.ApplyInstance(p);
 
-                case "input.simulate":
-                    return InputSimulator.Simulate(p);
+                case "input.beginSimulate":
+                    return InputSimulator.Begin(p);
+                case "input.simulateStatus":
+                    return InputSimulator.Status(p);
                 case "animator.getState":
                     return AnimatorBridge.GetState(p);
                 case "animator.setParameter":
                     return AnimatorBridge.SetParameter(p);
                 case "animator.editTransition":
-                    return AnimatorBridge.EditTransition(p);
+                    return UndoStep.Run(AnimatorBridge.EditTransition, p);
 
                 case "editor.executeMenuItem":
                     return MenuBridge.ExecuteMenuItem(p);
@@ -225,10 +229,7 @@ namespace UnityVibeOS
                     return ScriptEditor.ApplyStructuredEdits(p);
 
                 case "code.execute":
-                    return CodeExecutor.Execute(p);
-
-                case "reflect.query":
-                    return ReflectionBridge.Handle(p);
+                    return UndoStep.Run(CodeExecutor.Execute, p);
 
                 case "asset.import":
                     return AssetMutators.ImportAsset(p);
@@ -241,25 +242,25 @@ namespace UnityVibeOS
                     return PackageManagerBridge.Add(p);
 
                 case "edit.setSerializedField":
-                    return Mutators.SetSerializedField(p);
+                    return UndoStep.Run(Mutators.SetSerializedField, p);
                 case "edit.setTransform":
-                    return Mutators.SetTransform(p);
+                    return UndoStep.Run(Mutators.SetTransform, p);
                 case "edit.reparent":
-                    return Mutators.Reparent(p);
+                    return UndoStep.Run(Mutators.Reparent, p);
                 case "edit.paintTilemap":
-                    return TilemapMutators.PaintTilemap(p);
+                    return UndoStep.Run(TilemapMutators.PaintTilemap, p);
                 case "edit.addComponent":
-                    return Mutators.AddComponent(p);
+                    return UndoStep.Run(Mutators.AddComponent, p);
                 case "edit.createGameObject":
-                    return Mutators.CreateGameObject(p);
+                    return UndoStep.Run(Mutators.CreateGameObject, p);
                 case "edit.saveScene":
                     return Mutators.SaveScene(p);
                 case "edit.assignReference":
-                    return Mutators.AssignReference(p);
+                    return UndoStep.Run(Mutators.AssignReference, p);
                 case "edit.wireUiButton":
-                    return Mutators.WireUiButton(p);
+                    return UndoStep.Run(Mutators.WireUiButton, p);
                 case "edit.instantiatePrefab":
-                    return AssetMutators.InstantiatePrefab(p);
+                    return UndoStep.Run(AssetMutators.InstantiatePrefab, p);
                 case "edit.createScriptableObject":
                     return AssetMutators.CreateScriptableObject(p);
                 case "edit.createMaterial":
@@ -267,9 +268,9 @@ namespace UnityVibeOS
                 case "edit.createPrefabVariant":
                     return AssetMutators.CreatePrefabVariant(p);
                 case "edit.deleteGameObject":
-                    return Mutators.DeleteGameObject(p);
+                    return UndoStep.Run(Mutators.DeleteGameObject, p);
                 case "edit.removeComponent":
-                    return Mutators.RemoveComponent(p);
+                    return UndoStep.Run(Mutators.RemoveComponent, p);
                 case "edit.deleteAsset":
                     return AssetMutators.DeleteAsset(p);
 

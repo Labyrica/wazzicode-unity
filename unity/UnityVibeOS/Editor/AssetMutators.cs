@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
 using static UnityVibeOS.BridgeParams;
 
@@ -17,28 +18,24 @@ namespace UnityVibeOS
     {
         public static IDictionary<string, object> InstantiatePrefab(IDictionary<string, object> p)
         {
+            Mutators.RequireEditMode();
             string prefabPath = ResolveAssetPath(p, "prefabPath", "prefabGuid");
             var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(prefabPath);
             if (prefab == null) throw new BridgeRouter.HandlerError("ASSET_NOT_FOUND", $"No prefab at '{prefabPath}'.");
+
+            var parent = Mutators.ParentForNew(p);
+            var stage = PrefabStageUtility.GetCurrentPrefabStage();
+            if (parent != null && stage != null && parent.scene == stage.scene && Array.IndexOf(AssetDatabase.GetDependencies(prefabPath), stage.assetPath) >= 0)
+                throw Invalid($"'{prefabPath}' contains '{stage.assetPath}', which is open in prefab mode, and a prefab cannot contain itself. To place it in the scene, close the prefab with unity_save_prefab and closeAfter:true.");
 
             var instance = (GameObject)PrefabUtility.InstantiatePrefab(prefab);
             if (instance == null) throw new BridgeRouter.HandlerError("INTERNAL_ERROR", "InstantiatePrefab returned null.");
 
             string name = Str(p, "name");
             if (!string.IsNullOrEmpty(name)) instance.name = name;
+            if (parent != null) instance.transform.SetParent(parent.transform, false);
 
-            string parentPath = Str(p, "parentPath");
-            if (!string.IsNullOrEmpty(parentPath))
-            {
-                var parent = FindByPath(parentPath);
-                if (parent == null)
-                {
-                    UnityEngine.Object.DestroyImmediate(instance);
-                    throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", $"Parent '{parentPath}' not found.");
-                }
-                instance.transform.SetParent(parent.transform, false);
-            }
-
+            PrefabUtility.RecordPrefabInstancePropertyModifications(instance);
             Undo.RegisterCreatedObjectUndo(instance, $"UnityVibeOS instantiate {prefab.name}");
             string dirtied = null;
             if (instance.scene.IsValid())
@@ -49,8 +46,9 @@ namespace UnityVibeOS
             return new Dictionary<string, object>
             {
                 { "applied", true },
-                { "summary", $"Instantiated prefab '{prefab.name}' into the scene" },
+                { "summary", $"Instantiated prefab '{prefab.name}' into {SceneInspector.PlaceOf(instance)}" },
                 { "createdPath", SceneInspector.PathOf(instance) },
+                { "instanceId", instance.GetInstanceID() },
                 { "sceneDirtied", dirtied },
                 { "undoable", true }
             };
@@ -72,7 +70,7 @@ namespace UnityVibeOS
             var so = ScriptableObject.CreateInstance(type);
             string unique = AssetDatabase.GenerateUniqueAssetPath(path);
             AssetDatabase.CreateAsset(so, unique);
-            AssetDatabase.SaveAssets();
+            AssetDatabase.SaveAssetIfDirty(so);
             return CreatedAsset($"Created {typeName} asset", unique);
         }
 
@@ -93,7 +91,7 @@ namespace UnityVibeOS
             var mat = new Material(shader);
             string unique = AssetDatabase.GenerateUniqueAssetPath(path);
             AssetDatabase.CreateAsset(mat, unique);
-            AssetDatabase.SaveAssets();
+            AssetDatabase.SaveAssetIfDirty(mat);
             return CreatedAsset($"Created material with shader '{shader.name}'", unique);
         }
 
@@ -341,17 +339,6 @@ namespace UnityVibeOS
             string leaf = Path.GetFileName(folder);
             EnsureFolder(parent);
             AssetDatabase.CreateFolder(parent, leaf);
-        }
-
-        static GameObject FindByPath(string path)
-        {
-            foreach (var go in Resources.FindObjectsOfTypeAll<GameObject>())
-            {
-                if (go == null || !go.scene.IsValid()) continue;
-                if ((go.hideFlags & HideFlags.HideAndDontSave) != 0) continue;
-                if (SceneInspector.PathOf(go) == path) return go;
-            }
-            return null;
         }
 
         static BridgeRouter.HandlerError Invalid(string msg) => new BridgeRouter.HandlerError("INVALID_ARGUMENT", msg);

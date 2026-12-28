@@ -79,7 +79,7 @@ namespace UnityVibeOS
             }
             if (go == null && !string.IsNullOrEmpty(path))
             {
-                go = FindByPath(path);
+                go = SceneInspector.FindByPath(path);
             }
             if (go == null)
             {
@@ -101,7 +101,7 @@ namespace UnityVibeOS
             int instanceId = Int(p, "instanceId", 0);
             string path = Str(p, "path");
             var go = instanceId != 0 ? EditorCompat.IdToObject(instanceId) as GameObject : null;
-            if (go == null && !string.IsNullOrEmpty(path)) go = FindByPath(path);
+            if (go == null && !string.IsNullOrEmpty(path)) go = SceneInspector.FindByPath(path);
             if (go == null)
                 throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", "Runtime target not found (provide instanceId or path).");
             if (EditorUtility.IsPersistent(go)
@@ -139,7 +139,7 @@ namespace UnityVibeOS
             if (component == null)
                 throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", $"Component '{componentName}' not found on '{go.name}'.");
 
-            var serialized = new SerializedObject(component);
+            using var serialized = new SerializedObject(component);
             var property = serialized.FindProperty(field);
             if (property == null)
                 throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", $"Serialized field '{field}' not found on '{componentName}'.");
@@ -156,25 +156,6 @@ namespace UnityVibeOS
                 { "runtimeOnly", true },
                 { "undoable", false }
             };
-        }
-
-        static GameObject FindByPath(string path)
-        {
-            GameObject match = null;
-            var all = Resources.FindObjectsOfTypeAll<GameObject>();
-            foreach (var go in all)
-            {
-                if (go == null || !go.scene.IsValid()) continue;
-                if ((go.hideFlags & HideFlags.HideAndDontSave) != 0) continue;
-                if (SceneInspector.PathOf(go) != path) continue;
-                if (match != null)
-                {
-                    throw new BridgeRouter.HandlerError("INVALID_ARGUMENT",
-                        $"Hierarchy path '{path}' matches multiple loaded objects. Use instanceId to select one unambiguously.");
-                }
-                match = go;
-            }
-            return match;
         }
 
         static Type ResolveComponentType(string name)

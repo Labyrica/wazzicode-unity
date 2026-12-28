@@ -1,17 +1,19 @@
-#if UNITY_INCLUDE_TESTS
+#if UNITY_TESTS_FRAMEWORK
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using UnityEditor;
 using UnityEditor.TestTools.TestRunner.Api;
+using UnityEditorInternal;
 using UnityEngine;
 
 namespace UnityVibeOS
 {
     /// <summary>
     /// Optional integration with the Unity Test Framework. Lives in its own assembly guarded by
-    /// UNITY_INCLUDE_TESTS so the core bridge still compiles when the package is absent. It
+    /// UNITY_TESTS_FRAMEWORK so the core bridge still compiles when the package is absent. It
     /// self-registers test.run / test.status / test.cancel handlers into <see cref="BridgeRouter"/>.
     ///
     /// Test runs are asynchronous and PlayMode runs reload the script domain, so run state is
@@ -32,6 +34,21 @@ namespace UnityVibeOS
         static volatile bool RunActive;
         static volatile string ActiveRunId;
 
+        /// <summary>What the runner's next step may do without waiting for the next Editor update.</summary>
+        enum Pace { WaitForUpdate, WhileTestsAdvance, Free }
+
+        // A domain reload in the middle of a test starts at the default: wait.
+        static Pace _pace;
+        static int _advances, _seenAdvances;
+        static bool _moved;
+
+        /// <summary>
+        /// The Test Framework runs a [UnityOneTimeTearDown] (since 1.5) in the step that ends the last test
+        /// of a fixture, and it may wait for updates.
+        /// </summary>
+        static readonly Type OneTimeTearDown = typeof(UnityEngine.TestTools.TestPlatform).Assembly.GetType("UnityEngine.TestTools.UnityOneTimeTearDownAttribute");
+        static bool TearDownMayWait => OneTimeTearDown != null && TypeCache.GetMethodsWithAttribute(OneTimeTearDown).Count > 0;
+
         static TestRunnerBridge()
         {
             RehydrateExecution(ReadState());
@@ -43,6 +60,7 @@ namespace UnityVibeOS
             BridgeRouter.Register("test.status", Status);
             BridgeRouter.Register("test.cancel", Cancel);
             BridgeServer.RegisterAwait("test.await", AwaitSettled, "test.status");
+            SceneNavigator.TestsAreRunning = () => TryGetActiveNativeRunIds(out var runIds) && runIds.Count > 0;
         }
 
         static object Run(IDictionary<string, object> p)
@@ -79,6 +97,15 @@ namespace UnityVibeOS
             var mode = modeStr.Equals("PlayMode", StringComparison.OrdinalIgnoreCase) ? TestMode.PlayMode : TestMode.EditMode;
             string filter = p != null && p.TryGetValue("filter", out var f) && f != null ? f.ToString() : null;
 
+            if (EditorApplication.isCompiling)
+                throw new BridgeRouter.HandlerError("UNITY_COMPILING", "Unity is still compiling, so the tests would run the old code. Wait with unity_wait_for_compile first.");
+            // The Test Framework would also wait forever for play mode, which Unity does not enter then.
+            CompileWatcher.RequireNoErrors("the tests would run the old code");
+
+            // Unity asks in a dialog whether to save them, and waits for the answer.
+            AutoSaveGuard.SaveDirtyScenesIfAuto();
+            SceneNavigator.RequireSavedScenes("Unity cannot run tests while a scene has unsaved changes. Save it first with unity_save_scene, or with EditorSceneManager.SaveScene(scene, path) through unity_execute_code if it has no file yet.");
+
             var execFilter = new Filter { testMode = mode };
             if (!string.IsNullOrEmpty(filter)) execFilter.testNames = new[] { filter };
             string runId = Api.Execute(new ExecutionSettings(execFilter));
@@ -102,6 +129,7 @@ namespace UnityVibeOS
             SessionState.SetString(StateKey, MiniJson.Serialize(state));
             RunActive = true;
             ActiveRunId = runId;
+            _pace = Pace.Free;
             EditorApplication.update -= MonitorNativeRun;
             EditorApplication.update += MonitorNativeRun;
 
@@ -253,6 +281,8 @@ namespace UnityVibeOS
                 return;
             }
 
+            StepAhead();
+
             string expectedRunId = ActiveRunId;
             var state = ReadState();
             if (string.IsNullOrEmpty(expectedRunId) || !MatchesRunId(state, expectedRunId))
@@ -268,7 +298,7 @@ namespace UnityVibeOS
                 return;
             }
 
-            bool expectedActive = nativeRunIds.Contains(expectedRunId);
+            bool expectedActive = nativeRunIds.Contains(expectedRunId) || (nativeRunIds.Count == 0 && IsPlayingTests(state));
             if (HasForeignRun(nativeRunIds, expectedRunId)) MarkCorrelationConflict(state);
             if (!expectedActive)
             {
@@ -284,6 +314,47 @@ namespace UnityVibeOS
                 }
             }
         }
+
+        /// <summary>
+        /// The Test Framework takes one step per Editor update, and there are about 40 around even a
+        /// single test: eight seconds with the Editor in the background, where updates come every 100
+        /// to 200 ms. Steps outside of tests need no update in between (runSynchronously takes them
+        /// all at once), so take them here. A test that spans frames keeps getting one step per update.
+        /// </summary>
+        static void StepAhead()
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            int budgetMs = InternalEditorUtility.isApplicationActive ? 8 : 200;
+            int freeSteps = 0; // limited, because the framework may be waiting for something
+            // During the tests a step that starts or ends none may be a one-time setup waiting for updates.
+            while (!_moved
+                && ((_pace == Pace.Free && freeSteps++ < 50) || (_pace == Pace.WhileTestsAdvance && _advances != _seenAdvances))
+                && !EditorApplication.isPlayingOrWillChangePlaymode
+                && watch.ElapsedMilliseconds < budgetMs)
+            {
+                _seenAdvances = _advances;
+                var callbacks = EditorApplication.update.GetInvocationList();
+                var steps = callbacks.Where(IsFrameworkStep).ToList();
+                if (steps.Count == 0) return;
+                // Unity still calls a step behind this callback in the same update, so a test would get two.
+                EditorApplication.CallbackFunction own = MonitorNativeRun;
+                if (Array.IndexOf(callbacks, steps[steps.Count - 1]) > Array.IndexOf(callbacks, own))
+                {
+                    EditorApplication.update -= own;
+                    EditorApplication.update += own;
+                    _moved = true;
+                    return;
+                }
+                foreach (EditorApplication.CallbackFunction step in steps) step();
+            }
+            // The framework itself takes the next step, before this callback. Only what that one does counts
+            // then, so forget what was seen up to here.
+            _moved = false;
+            _seenAdvances = _advances;
+        }
+
+        static bool IsFrameworkStep(Delegate callback)
+            => (callback.Method.DeclaringType?.Namespace ?? "").StartsWith("UnityEditor.TestTools.TestRunner", StringComparison.Ordinal);
 
         static bool TryGetActiveNativeRunIds(out HashSet<string> runIds)
         {
@@ -326,6 +397,17 @@ namespace UnityVibeOS
                 return false;
             }
         }
+
+        static bool IsOnlyRun(HashSet<string> runIds, string expectedRunId, Dictionary<string, object> state)
+            => runIds.Count == 1 ? runIds.Contains(expectedRunId) : runIds.Count == 0 && IsPlayingTests(state);
+
+        /// <summary>
+        /// Version 1.1 of the Test Framework drops a Play Mode run from its list in the domain reload that
+        /// enters play mode, and reports the results just before play mode ends.
+        /// </summary>
+        static bool IsPlayingTests(Dictionary<string, object> state)
+            => state.TryGetValue("mode", out var mode) && nameof(TestMode.PlayMode).Equals(mode)
+                && (EditorApplication.isPlaying || EditorApplication.isPlayingOrWillChangePlaymode);
 
         static bool HasForeignRun(HashSet<string> runIds, string expectedRunId)
         {
@@ -435,6 +517,7 @@ namespace UnityVibeOS
         {
             public void RunStarted(ITestAdaptor testsToRun)
             {
+                Advance(Pace.WhileTestsAdvance);
                 string expectedRunId = ActiveRunId;
                 var state = ReadState();
                 if (string.IsNullOrEmpty(expectedRunId) || !MatchesRunId(state, expectedRunId)) return;
@@ -445,7 +528,7 @@ namespace UnityVibeOS
                     CompleteWithoutAttributedResult(state);
                     return;
                 }
-                if (nativeRunIds.Count != 1 || !nativeRunIds.Contains(expectedRunId))
+                if (!IsOnlyRun(nativeRunIds, expectedRunId, state))
                 {
                     if (HasForeignRun(nativeRunIds, expectedRunId)) MarkCorrelationConflict(state);
                     return;
@@ -454,12 +537,25 @@ namespace UnityVibeOS
                 SessionState.SetString(StateKey, MiniJson.Serialize(state));
             }
 
-            public void TestStarted(ITestAdaptor test) { }
+            public void TestStarted(ITestAdaptor test)
+            {
+                Advance(test.IsSuite ? _pace : Pace.WaitForUpdate);
+            }
 
-            public void TestFinished(ITestResultAdaptor result) { }
+            public void TestFinished(ITestResultAdaptor result)
+            {
+                Advance(result.Test != null && result.Test.IsSuite ? _pace : TearDownMayWait ? Pace.WaitForUpdate : Pace.WhileTestsAdvance);
+            }
+
+            static void Advance(Pace pace)
+            {
+                _pace = pace;
+                _advances++;
+            }
 
             public void RunFinished(ITestResultAdaptor result)
             {
+                Advance(Pace.Free);
                 string finishedRunId = ActiveRunId;
                 var state = ReadState();
                 if (string.IsNullOrEmpty(finishedRunId) || !MatchesRunId(state, finishedRunId))
@@ -474,7 +570,7 @@ namespace UnityVibeOS
                     CompleteWithoutAttributedResult(state);
                     return;
                 }
-                if (nativeRunIds.Count != 1 || !nativeRunIds.Contains(finishedRunId))
+                if (!IsOnlyRun(nativeRunIds, finishedRunId, state))
                 {
                     if (HasForeignRun(nativeRunIds, finishedRunId)) MarkCorrelationConflict(state);
                     return;
@@ -501,8 +597,10 @@ namespace UnityVibeOS
                     foreach (var child in node.Children) Flatten(child, outList, ref passed, ref failed, ref skipped);
                     return;
                 }
-                // Leaf = a single test case.
                 string status = node.TestStatus.ToString();
+                // With no test to run, the root itself comes back without children, and as passed.
+                if (node.Test != null && node.Test.IsSuite && status != "Failed") return;
+                // Leaf = a single test case.
                 if (status == "Passed") passed++;
                 else if (status == "Failed") failed++;
                 else if (status == "Skipped") skipped++;

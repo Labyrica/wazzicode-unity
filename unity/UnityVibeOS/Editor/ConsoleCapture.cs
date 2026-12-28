@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Text.RegularExpressions;
 using System.Threading;
 using UnityEditor;
+using UnityEditor.Compilation;
 using UnityEngine;
 
 namespace UnityVibeOS
@@ -24,6 +26,8 @@ namespace UnityVibeOS
 
         const int CAPACITY = 2000;
         const string StateKey = "UnityVibeOS.consoleCapture.v1";
+        // "Assets/Player.cs(12,5): error CS0103: ..."
+        static readonly Regex CompilerMessage = new Regex(@"^[^\n]+\(\d+,\d+\): (error|warning) \w+:", RegexOptions.CultureInvariant);
         static readonly object Lock = new object();
         static readonly Queue<Entry> Buffer = new Queue<Entry>(CAPACITY);
         static long? LatestEvictedTimestamp;
@@ -38,6 +42,23 @@ namespace UnityVibeOS
             Application.logMessageReceivedThreaded += OnLog;
             AssemblyReloadEvents.beforeAssemblyReload -= BeforeAssemblyReload;
             AssemblyReloadEvents.beforeAssemblyReload += BeforeAssemblyReload;
+            CompilationPipeline.compilationStarted -= DropCompilerMessages;
+            CompilationPipeline.compilationStarted += DropCompilerMessages;
+        }
+
+        /// <summary>
+        /// Unity's own console does the same. Kept, an error that has been fixed would fail every later
+        /// verification.
+        /// </summary>
+        static void DropCompilerMessages(object _)
+        {
+            lock (Lock)
+            {
+                var entries = Buffer.ToArray();
+                Buffer.Clear();
+                foreach (var entry in entries)
+                    if (!CompilerMessage.IsMatch(entry.Message)) Buffer.Enqueue(entry);
+            }
         }
 
         static void OnLog(string message, string stackTrace, LogType type)

@@ -151,7 +151,7 @@ namespace UnityVibeOS
                 foreach (var comp in go.GetComponents<Component>())
                 {
                     if (comp == null) continue; // missing script handled separately
-                    var so = new SerializedObject(comp);
+                    using var so = new SerializedObject(comp);
                     var it = so.GetIterator();
                     while (it.NextVisible(true))
                     {
@@ -210,17 +210,15 @@ namespace UnityVibeOS
             if (limit <= 0) limit = 500;
             var list = new List<object>();
             bool truncated = false;
-            // Reverse lookup: scan every asset and ask whether its direct dependencies include `path`.
-            foreach (var other in AssetDatabase.GetAllAssetPaths())
+            if (_referencedBy == null) _referencedBy = ScanReferences();
+            if (_referencedBy.TryGetValue(path, out var referencing))
             {
-                if (!other.StartsWith("Assets/")) continue;
-                if (other == path) continue;
-                var deps = AssetDatabase.GetDependencies(other, false);
-                bool refs = false;
-                foreach (var d in deps) { if (d == path) { refs = true; break; } }
-                if (!refs) continue;
-                if (list.Count >= limit) { truncated = true; break; }
-                list.Add(AssetRef(other));
+                foreach (var other in referencing)
+                {
+                    if (other == path) continue;
+                    if (list.Count >= limit) { truncated = true; break; }
+                    list.Add(AssetRef(other));
+                }
             }
             return new Dictionary<string, object>
             {
@@ -231,6 +229,30 @@ namespace UnityVibeOS
                 { "truncated", truncated }
             };
         }
+
+        /// <summary>
+        /// The assets under Assets/ that directly depend on each asset. Finding the references to one
+        /// asset takes a scan of the whole project that freezes the Editor, so the result is kept for
+        /// the next queries and dropped as soon as any asset changes.
+        /// </summary>
+        static Dictionary<string, List<string>> _referencedBy;
+
+        static Dictionary<string, List<string>> ScanReferences()
+        {
+            var index = new Dictionary<string, List<string>>();
+            foreach (var asset in AssetDatabase.GetAllAssetPaths())
+            {
+                if (!asset.StartsWith("Assets/")) continue;
+                foreach (var dependency in AssetDatabase.GetDependencies(asset, false))
+                {
+                    if (!index.TryGetValue(dependency, out var referencing)) index[dependency] = referencing = new List<string>();
+                    referencing.Add(asset);
+                }
+            }
+            return index;
+        }
+
+        internal static void ForgetReferences() => _referencedBy = null;
 
         // ---- helpers ----
 
@@ -265,5 +287,12 @@ namespace UnityVibeOS
             stack.Insert(0, root.name);
             return "/" + string.Join("/", stack);
         }
+    }
+
+    /// <summary>Unity calls this after every import, move or deletion of assets.</summary>
+    sealed class AssetGraphChangeListener : AssetPostprocessor
+    {
+        static void OnPostprocessAllAssets(string[] imported, string[] deleted, string[] moved, string[] movedFrom)
+            => AssetGraph.ForgetReferences();
     }
 }

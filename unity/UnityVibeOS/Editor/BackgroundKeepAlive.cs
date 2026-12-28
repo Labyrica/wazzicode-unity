@@ -79,8 +79,8 @@ namespace UnityVibeOS
         static void StartWaker()
         {
             StopWaker();
-            // Threadpool timer — the OS keeps firing it regardless of Unity's focus. WakePump is a
-            // no-op off Windows, so this is harmless to run everywhere.
+            if (!BackgroundPower.NeedsWakePump) return;
+            // Threadpool timer — the OS keeps firing it regardless of Unity's focus.
             _waker = new Timer(_ => BackgroundPower.WakePump(), null, 0, WakeIntervalMs);
         }
 
@@ -114,7 +114,8 @@ namespace UnityVibeOS
             // Stay light while idle in the background — the waker keeps the pump warm, so the next
             // call still wakes us instantly. Only spin the loop when there's work or play mode to run.
             bool pending = MainThreadDispatcher.HasPending;
-            if (!pending && !EditorApplication.isPlaying) return;
+            bool advancing = EditorApplication.isPlaying && (!EditorApplication.isPaused || PlayModeControl.StepsRemaining > 0);
+            if (!pending && !advancing) return;
 
             try
             {

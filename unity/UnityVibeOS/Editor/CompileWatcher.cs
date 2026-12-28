@@ -71,11 +71,18 @@ namespace UnityVibeOS
             return new Dictionary<string, object>
             {
                 { "isCompiling", isCompiling },
-                { "hasErrors", errorCount > 0 },
+                { "hasErrors", errorCount > 0 || EditorUtility.scriptCompilationFailed },
                 { "errorCount", errorCount },
                 { "warningCount", warningCount },
                 { "errors", errors }
             };
+        }
+
+        /// <summary>Until every script compiles, Unity keeps the old code loaded and does not enter play mode.</summary>
+        public static void RequireNoErrors(string consequence)
+        {
+            if (EditorUtility.scriptCompilationFailed)
+                throw new BridgeRouter.HandlerError("INVALID_ARGUMENT", $"Scripts have compile errors, so {consequence}. Fix them first; unity_wait_for_compile lists them.");
         }
 
         public static IDictionary<string, object> RefreshAssets()

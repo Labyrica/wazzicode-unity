@@ -59,8 +59,7 @@ namespace UnityVibeOS
                 {
                     try
                     {
-                        var so = new SerializedObject(comp);
-                        entry["fields"] = SerializedReader.ReadFields(so);
+                        using (var so = new SerializedObject(comp)) entry["fields"] = SerializedReader.ReadFields(so);
                     }
                     catch (System.Exception e)
                     {

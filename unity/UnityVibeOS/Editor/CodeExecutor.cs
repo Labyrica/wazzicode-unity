@@ -145,7 +145,7 @@ namespace UnityVibeOS
                 { "logs", captured },
                 { "summary", error == null
                     ? $"Compiled and executed; returned {returnType}."
-                    : "Compiled but threw at runtime." }
+                    : "Compiled but threw at runtime. What it changed before that stays." }
             };
             if (error != null) result["runtimeError"] = error;
             return result;

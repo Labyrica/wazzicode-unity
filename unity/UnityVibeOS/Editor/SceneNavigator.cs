@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.IO;
 using UnityEditor;
@@ -14,36 +15,57 @@ namespace UnityVibeOS
     /// </summary>
     public static class SceneNavigator
     {
+        /// <summary>Set by the optional Test Framework integration. Also true for a run that the user started.</summary>
+        public static Func<bool> TestsAreRunning = () => false;
+
+        /// <summary>Tests run in a temporary scene, and afterwards Unity opens the scenes from before again.</summary>
+        public static void RequireNoTestRun()
+        {
+            if (TestsAreRunning())
+                throw new BridgeRouter.HandlerError("INVALID_ARGUMENT", "Unity is running tests in a temporary scene, so this would be lost afterwards. Try again when they have finished.");
+        }
+
         public static IDictionary<string, object> OpenScene(IDictionary<string, object> p)
         {
             string scenePath = RequireScenePath(p);
-            bool discard = p.TryGetValue("discardUnsavedChanges", out var dv) && dv != null && System.Convert.ToBoolean(dv);
+            RequireNoTestRun();
+            bool discard = p.TryGetValue("discardUnsavedChanges", out var dv) && dv != null && Convert.ToBoolean(dv);
 
-            if (!discard)
-            {
-                var dirty = new List<object>();
-                for (int i = 0; i < SceneManager.sceneCount; i++)
-                {
-                    var s = SceneManager.GetSceneAt(i);
-                    if (s.isDirty) dirty.Add(string.IsNullOrEmpty(s.path) ? (s.name + " (unsaved)") : s.path);
-                }
-                if (dirty.Count > 0)
-                {
-                    throw new BridgeRouter.HandlerError(
-                        "UNSAVED_CHANGES",
-                        "Opening a scene would discard unsaved changes. Save first or pass discardUnsavedChanges:true.",
-                        new Dictionary<string, object> { { "dirtyScenes", dirty } });
-                }
-            }
+            if (!discard) RequireSavedScenes("Opening a scene would discard unsaved changes. Save first or pass discardUnsavedChanges:true.");
+            else if (PrefabStageUtility.GetCurrentPrefabStage() is PrefabStage stage) stage.ClearDirtiness(); // or Unity asks in a modal dialog
 
             EditorSceneManager.OpenScene(scenePath, OpenSceneMode.Single);
             return Result(scenePath);
         }
 
+        public static void RequireSavedScenes(string message)
+        {
+            var dirty = new List<object>();
+            for (int i = 0; i < SceneManager.sceneCount; i++)
+            {
+                var s = SceneManager.GetSceneAt(i);
+                if (s.isDirty) dirty.Add(string.IsNullOrEmpty(s.path) ? (s.name + " (unsaved)") : s.path);
+            }
+            var openPrefab = PrefabStageUtility.GetCurrentPrefabStage();
+            if (openPrefab != null && openPrefab.scene.isDirty) dirty.Add(openPrefab.assetPath + " (open in prefab mode, save it with unity_save_prefab)");
+            if (dirty.Count > 0)
+                throw new BridgeRouter.HandlerError("UNSAVED_CHANGES", $"{message} Unsaved: {string.Join(", ", dirty)}.", new Dictionary<string, object> { { "dirtyScenes", dirty } });
+        }
+
+        /// <summary>For actions that close or reload an open prefab: Unity would ask about its changes in a modal dialog.</summary>
+        public static void RequireSavedPrefab(string reason)
+        {
+            var stage = PrefabStageUtility.GetCurrentPrefabStage();
+            if (stage != null && stage.scene.isDirty)
+                throw new BridgeRouter.HandlerError("UNSAVED_CHANGES", $"{reason}, and '{stage.assetPath}' has unsaved changes. Save it with unity_save_prefab first.");
+        }
+
         public static IDictionary<string, object> LoadSceneAdditive(IDictionary<string, object> p)
         {
             string scenePath = RequireScenePath(p);
-            // Additive load preserves existing scenes (and their unsaved edits), so no dirty guard.
+            RequireNoTestRun();
+            // Additive load preserves existing scenes (and their unsaved edits), so they need no guard.
+            RequireSavedPrefab("Loading a scene closes the open prefab");
             EditorSceneManager.OpenScene(scenePath, OpenSceneMode.Additive);
             return Result(scenePath);
         }

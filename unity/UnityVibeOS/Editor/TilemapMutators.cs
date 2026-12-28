@@ -36,8 +36,13 @@ namespace UnityVibeOS
             var cells = CollectCells(p);
             if (cells.Count == 0) throw Invalid("No cells given. Provide 'cells' [{x,y,z?}] or a 'rect' {x,y,width,height}.");
 
-            Undo.RecordObject(tilemap, erase ? "UnityVibeOS erase tiles" : "UnityVibeOS paint tiles");
-            foreach (var cell in cells) tilemap.SetTile(cell, tile);
+            var tiles = new TileBase[cells.Count];
+            for (int i = 0; i < tiles.Length; i++) tiles[i] = tile;
+
+            // A complete copy, because RecordObject would diff the whole map property by property.
+            Undo.RegisterCompleteObjectUndo(tilemap, erase ? "UnityVibeOS erase tiles" : "UnityVibeOS paint tiles");
+            tilemap.SetTiles(cells.ToArray(), tiles);
+            PrefabUtility.RecordPrefabInstancePropertyModifications(tilemap);
             EditorUtility.SetDirty(tilemap);
             string dirtied = go.scene.IsValid() ? go.scene.path : null;
             if (go.scene.IsValid()) UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(go.scene);
@@ -52,6 +57,9 @@ namespace UnityVibeOS
                 { "undoable", true }
             };
         }
+
+        // Guards against a mistyped rect that would stall the Editor or exhaust its memory.
+        const int MaxCells = 512 * 512;
 
         static List<Vector3Int> CollectCells(IDictionary<string, object> p)
         {
@@ -68,6 +76,8 @@ namespace UnityVibeOS
             {
                 int x = IntOf(rect, "x", 0), y = IntOf(rect, "y", 0), z = IntOf(rect, "z", 0);
                 int w = IntOf(rect, "width", 0), h = IntOf(rect, "height", 0);
+                if (w > 0 && h > 0 && (long)w * h > MaxCells)
+                    throw Invalid($"'rect' covers {(long)w * h} cells; max is {MaxCells} per call. Split it into smaller blocks.");
                 for (int dx = 0; dx < w; dx++)
                     for (int dy = 0; dy < h; dy++)
                         result.Add(new Vector3Int(x + dx, y + dy, z));
@@ -81,22 +91,12 @@ namespace UnityVibeOS
             string path = Str(p, "tilemapPath");
             GameObject go = null;
             if (instanceId != 0) go = EditorCompat.IdToObject(instanceId) as GameObject;
-            if (go == null && !string.IsNullOrEmpty(path)) go = FindByPath(path);
+            if (go == null && !string.IsNullOrEmpty(path)) go = SceneInspector.FindByPath(path);
             if (go == null && instanceId == 0 && string.IsNullOrEmpty(path)) go = Selection.activeGameObject;
             if (go == null)
                 throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", "Tilemap GameObject not found (provide tilemapInstanceId or tilemapPath, or select one).");
+            if (go.scene.IsValid()) Mutators.RequireEditMode();
             return go;
-        }
-
-        static GameObject FindByPath(string path)
-        {
-            foreach (var go in Resources.FindObjectsOfTypeAll<GameObject>())
-            {
-                if (go == null || !go.scene.IsValid()) continue;
-                if ((go.hideFlags & HideFlags.HideAndDontSave) != 0) continue;
-                if (SceneInspector.PathOf(go) == path) return go;
-            }
-            return null;
         }
 
         static int IntOf(Dictionary<string, object> d, string key, int def)

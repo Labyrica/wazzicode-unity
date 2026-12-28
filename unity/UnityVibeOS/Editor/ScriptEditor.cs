@@ -28,6 +28,12 @@ namespace UnityVibeOS
     {
         const long MaxFileBytes = 8L * 1024 * 1024; // 8 MiB — source files are small; cap pathological reads.
         static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
+        static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
+        static readonly Encoding Latin1 = Encoding.GetEncoding(28591);
+        // Patterns come from the agent and run on the main thread, where one that backtracks
+        // exponentially, like (a+)+$, would freeze the Editor for good.
+        static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(2);
+        static readonly Regex ConstructorInitializer = new Regex(@"\G:\s*(?:this|base)\s*\(");
 
         // ---------- Read-side handlers ----------
 
@@ -37,7 +43,7 @@ namespace UnityVibeOS
             string abs = ResolveExisting(assetPath, requireText: true);
             byte[] bytes = File.ReadAllBytes(abs);
             if (bytes.Length > MaxFileBytes) throw Invalid($"File is {bytes.Length} bytes; exceeds the {MaxFileBytes} byte read cap.");
-            string contents = Utf8NoBom.GetString(StripBom(bytes));
+            string contents = Decode(bytes);
 
             int startLine = GetInt(p, "startLine", 0);
             int endLine = GetInt(p, "endLine", 0);
@@ -59,7 +65,7 @@ namespace UnityVibeOS
                 { "path", assetPath },
                 { "contents", contents },
                 { "sha256", Sha256(bytes) },
-                { "lineCount", CountLines(Utf8NoBom.GetString(StripBom(bytes))) },
+                { "lineCount", CountLines(Decode(bytes)) },
                 { "sizeBytes", bytes.Length },
                 { "truncated", truncated }
             };
@@ -83,7 +89,7 @@ namespace UnityVibeOS
                 { "exists", true },
                 { "sha256", Sha256(bytes) },
                 { "sizeBytes", bytes.Length },
-                { "lineCount", CountLines(Utf8NoBom.GetString(StripBom(bytes))) }
+                { "lineCount", CountLines(Decode(bytes)) }
             };
         }
 
@@ -95,30 +101,34 @@ namespace UnityVibeOS
             bool ignoreCase = GetBool(p, "ignoreCase", false);
             int maxResults = GetInt(p, "maxResults", 100);
             string abs = ResolveExisting(assetPath, requireText: true);
-            string contents = Utf8NoBom.GetString(StripBom(File.ReadAllBytes(abs)));
+            string contents = Decode(File.ReadAllBytes(abs));
 
             Regex rx;
-            try { rx = new Regex(pattern, ignoreCase ? RegexOptions.IgnoreCase | RegexOptions.Multiline : RegexOptions.Multiline); }
+            try { rx = new Regex(pattern, ignoreCase ? RegexOptions.IgnoreCase | RegexOptions.Multiline : RegexOptions.Multiline, RegexTimeout); }
             catch (Exception e) { throw Invalid($"Invalid regex: {e.Message}"); }
 
             var lines = SplitLines(contents);
             var matches = new List<object>();
             bool truncated = false;
-            for (int i = 0; i < lines.Count; i++)
+            try
             {
-                foreach (Match m in rx.Matches(lines[i]))
+                for (int i = 0; i < lines.Count; i++)
                 {
-                    if (matches.Count >= maxResults) { truncated = true; break; }
-                    matches.Add(new Dictionary<string, object>
+                    foreach (Match m in rx.Matches(lines[i]))
                     {
-                        { "line", i + 1 },
-                        { "column", m.Index + 1 },
-                        { "match", m.Value },
-                        { "lineText", lines[i].Length > 400 ? lines[i].Substring(0, 400) : lines[i] }
-                    });
+                        if (matches.Count >= maxResults) { truncated = true; break; }
+                        matches.Add(new Dictionary<string, object>
+                        {
+                            { "line", i + 1 },
+                            { "column", m.Index + 1 },
+                            { "match", m.Value },
+                            { "lineText", lines[i].Length > 400 ? lines[i].Substring(0, 400) : lines[i] }
+                        });
+                    }
+                    if (truncated) break;
                 }
-                if (truncated) break;
             }
+            catch (RegexMatchTimeoutException) { throw TooSlow(pattern); }
 
             return new Dictionary<string, object>
             {
@@ -167,7 +177,7 @@ namespace UnityVibeOS
             byte[] before = File.ReadAllBytes(abs);
             string shaBefore = Sha256(before);
             CheckPrecondition(p, shaBefore);
-            string contents = Utf8NoBom.GetString(StripBom(before));
+            string contents = Decode(before);
 
             var rawEdits = AsList(p, "edits");
             if (rawEdits == null || rawEdits.Count == 0) throw Invalid("Missing 'edits' (a non-empty array of range edits).");
@@ -180,7 +190,7 @@ namespace UnityVibeOS
                 int startCol = GetInt(e, "startCol", 1);
                 int endLine = GetInt(e, "endLine", startLine);
                 int endCol = GetInt(e, "endCol", startCol);
-                string newText = e.TryGetValue("newText", out var nt) && nt != null ? nt.ToString() : "";
+                string newText = WithLineEndingsOf(contents, e.TryGetValue("newText", out var nt) && nt != null ? nt.ToString() : "");
                 if (startLine < 1) throw Invalid("Edit 'startLine' is 1-based and required.");
                 int s = OffsetOf(contents, startLine, startCol);
                 int en = OffsetOf(contents, endLine, endCol);
@@ -188,18 +198,19 @@ namespace UnityVibeOS
                 spans.Add((s, en, newText));
             }
 
-            // Detect overlaps, then apply from the end so earlier offsets stay valid.
-            var ordered = spans.OrderBy(x => x.start).ToList();
+            // Detect overlaps, then apply from the end so earlier offsets stay valid. Edits that start at
+            // the same position keep their given order, with inserts ahead of the replacement.
+            var ordered = spans.OrderBy(x => x.start).ThenBy(x => x.end).ToList();
             for (int i = 1; i < ordered.Count; i++)
                 if (ordered[i].start < ordered[i - 1].end)
                     throw Invalid("Edits overlap. Make ranges disjoint, or apply them in separate calls.");
 
             var sb = new StringBuilder(contents);
-            foreach (var span in ordered.OrderByDescending(x => x.start))
+            foreach (var span in Enumerable.Reverse(ordered))
                 sb.Remove(span.start, span.end - span.start).Insert(span.start, span.text);
             string updated = sb.ToString();
 
-            return WriteResult(assetPath, abs, shaBefore, contents, updated, GetBool(p, "preview", false), $"Applied {spans.Count} text edit(s) to {assetPath}", spans.Count);
+            return WriteResult(assetPath, abs, before, contents, updated, GetBool(p, "preview", false), $"Applied {spans.Count} text edit(s) to {assetPath}", spans.Count);
         }
 
         public static IDictionary<string, object> ApplyStructuredEdits(IDictionary<string, object> p)
@@ -209,7 +220,7 @@ namespace UnityVibeOS
             byte[] before = File.ReadAllBytes(abs);
             string shaBefore = Sha256(before);
             CheckPrecondition(p, shaBefore);
-            string original = Utf8NoBom.GetString(StripBom(before));
+            string original = Decode(before);
 
             var rawEdits = AsList(p, "edits");
             if (rawEdits == null || rawEdits.Count == 0) throw Invalid("Missing 'edits' (a non-empty array of structured ops).");
@@ -219,52 +230,68 @@ namespace UnityVibeOS
             foreach (var item in rawEdits)
             {
                 if (!(item is IDictionary<string, object> e)) throw Invalid("Each edit must be an object.");
-                text = ApplyOneStructured(text, e);
+                text = ApplyOneStructured(text, e, assetPath);
                 count++;
             }
 
-            return WriteResult(assetPath, abs, shaBefore, original, text, GetBool(p, "preview", false), $"Applied {count} structured edit(s) to {assetPath}", count);
+            return WriteResult(assetPath, abs, before, original, text, GetBool(p, "preview", false), $"Applied {count} structured edit(s) to {assetPath}", count);
         }
 
         // ---------- Structured op engine ----------
 
-        static string ApplyOneStructured(string text, IDictionary<string, object> e)
+        static string ApplyOneStructured(string text, IDictionary<string, object> e, string assetPath)
         {
             string op = (Str(e, "op") ?? "").Trim();
-            string newText = e.TryGetValue("newText", out var nt) && nt != null ? nt.ToString() : "";
+            string newText = WithLineEndingsOf(text, e.TryGetValue("newText", out var nt) && nt != null ? nt.ToString() : "");
+            string method = newText.Trim('\r', '\n');
+            string nl = WithLineEndingsOf(text, "\n");
+            if (method.Length == 0 && (op == "replace_method" || op == "insert_method")) throw Invalid($"{op} needs 'newText'.");
             switch (op)
             {
                 case "prepend":
-                    return newText + (newText.EndsWith("\n") ? "" : "\n") + text;
+                    return newText + (newText.EndsWith("\n", StringComparison.Ordinal) ? "" : nl) + text;
                 case "append":
-                    return text + (text.EndsWith("\n") ? "" : "\n") + newText + (newText.EndsWith("\n") ? "" : "\n");
+                    return text + (text.EndsWith("\n", StringComparison.Ordinal) ? "" : nl) + newText + (newText.EndsWith("\n", StringComparison.Ordinal) ? "" : nl);
                 case "replace_method":
                 {
-                    var (s, en) = FindMethodSpan(text, ReqStr(e, "name", "replace_method needs 'name'"), Str(e, "className"), GetInt(e, "index", 0));
-                    return text.Substring(0, s) + newText + text.Substring(en);
+                    var old = FindMethod(text, ReqStr(e, "name", "replace_method needs 'name'"), Str(e, "className"), GetInt(e, "index", 0));
+                    // What stands above the signature stays, unless the new text brings its own.
+                    string head = method.TrimStart();
+                    int from = head.StartsWith("//", StringComparison.Ordinal) || head.StartsWith("/*", StringComparison.Ordinal) ? old.comments
+                        : head.StartsWith("[", StringComparison.Ordinal) ? old.attributes
+                        : old.signature;
+                    if (head.Length < method.Length) from = StartOfIndentation(text, from);
+                    return text.Substring(0, from) + method + text.Substring(old.end);
                 }
                 case "delete_method":
                 {
-                    var (s, en) = FindMethodSpan(text, ReqStr(e, "name", "delete_method needs 'name'"), Str(e, "className"), GetInt(e, "index", 0));
-                    // Swallow a trailing blank line so deletions don't leave a gap.
-                    int after = en;
-                    while (after < text.Length && (text[after] == '\r' || text[after] == '\n')) { after++; if (text[after - 1] == '\n') break; }
-                    return text.Substring(0, s) + text.Substring(after);
+                    var old = FindMethod(text, ReqStr(e, "name", "delete_method needs 'name'"), Str(e, "className"), GetInt(e, "index", 0));
+                    int from = StartOfIndentation(text, old.comments);
+                    string head = text.Substring(0, from), tail = text.Substring(old.end + TrailingComment(text, old.end));
+                    // The line break goes too, and one of the blank lines around the method.
+                    var gap = Regex.Match(tail, @"\A[ \t]*\r?\n([ \t]*\r?\n)?");
+                    if (gap.Success && from == StartOfLine(text, from))
+                    {
+                        tail = tail.Substring(gap.Length);
+                        if (!gap.Groups[1].Success) head = Regex.Replace(head, @"(?<=\n)[ \t]*\r?\n\z", "");
+                    }
+                    return head + tail;
                 }
                 case "insert_method":
                 {
                     string position = (Str(e, "position") ?? "end_of_class").Trim();
-                    string body = newText.EndsWith("\n") ? newText : newText + "\n";
                     if (position == "after" || position == "before")
                     {
-                        var (s, en) = FindMethodSpan(text, ReqStr(e, "name", "insert_method after/before needs 'name'"), Str(e, "className"), GetInt(e, "index", 0));
-                        int at = position == "after" ? en : s;
-                        string sep = position == "after" ? "\n" : "";
-                        return text.Substring(0, at) + sep + body + text.Substring(at);
+                        var other = FindMethod(text, ReqStr(e, "name", "insert_method after/before needs 'name'"), Str(e, "className"), GetInt(e, "index", 0));
+                        if (position == "before") return text.Insert(StartOfIndentation(text, other.comments), method + nl + nl);
+                        return text.Insert(other.end + TrailingComment(text, other.end), nl + nl + method);
                     }
-                    // end_of_class: insert before the closing brace of the (named or only) class.
-                    int insertAt = EndOfClassInsertionPoint(text, Str(e, "className"));
-                    return text.Substring(0, insertAt) + body + text.Substring(insertAt);
+                    if (position != "end_of_class") throw Invalid($"Unknown position '{position}'. Use end_of_class, after or before.");
+                    int close = EndOfClass(text, Str(e, "className"), assetPath);
+                    int at = StartOfIndentation(text, close);
+                    string body = text.Substring(0, at);
+                    bool separated = at == StartOfLine(text, at) && Regex.IsMatch(body, @"(\{\s*|\n[ \t]*\r?\n)\z");
+                    return body + (separated ? "" : nl) + method + nl + text.Substring(at);
                 }
                 case "anchor_insert":
                 {
@@ -291,7 +318,7 @@ namespace UnityVibeOS
         // ---------- Code-aware scanning ----------
 
         /// <summary>
-        /// Returns a copy of <paramref name="src"/> with every comment and string/char literal
+        /// Returns a copy of <paramref name="src"/> with every comment, preprocessor line and string/char literal
         /// replaced by spaces (newlines preserved). Brace/method matching runs on this mask so a
         /// '{', '}' or identifier inside a string or comment is never mistaken for real code.
         /// </summary>
@@ -316,53 +343,90 @@ namespace UnityVibeOS
                     if (i < n) { sb.Append(' '); i++; } // /
                     continue;
                 }
-                // Verbatim / interpolated-verbatim string  @"..."  $@"..."  @$"..."
-                if (ch == '@' || (ch == '$' && i + 1 < n && (src[i + 1] == '@')))
+                // Preprocessor line such as #if or #region
+                if (ch == '#')
                 {
-                    int q = i;
-                    while (q < n && src[q] != '"') { if (src[q] == '\n') break; q++; }
-                    if (q < n && src[q] == '"')
-                    {
-                        for (int k = i; k <= q; k++) sb.Append(src[k] == '\n' ? '\n' : ' ');
-                        i = q + 1;
-                        while (i < n)
-                        {
-                            if (src[i] == '"' && i + 1 < n && src[i + 1] == '"') { sb.Append("  "); i += 2; continue; }
-                            if (src[i] == '"') { sb.Append(' '); i++; break; }
-                            sb.Append(src[i] == '\n' ? '\n' : ' '); i++;
-                        }
-                        continue;
-                    }
-                }
-                // Regular string
-                if (ch == '"' || (ch == '$' && i + 1 < n && src[i + 1] == '"'))
-                {
-                    if (ch == '$') { sb.Append(' '); i++; }
-                    sb.Append(' '); i++; // opening quote
-                    while (i < n && src[i] != '"' && src[i] != '\n')
-                    {
-                        if (src[i] == '\\' && i + 1 < n) { sb.Append("  "); i += 2; continue; }
-                        sb.Append(' '); i++;
-                    }
-                    if (i < n && src[i] == '"') { sb.Append(' '); i++; }
+                    while (i < n && src[i] != '\n') { sb.Append(' '); i++; }
                     continue;
                 }
-                // Char literal
-                if (ch == '\'')
+                int end = StringStart(src, i) > 0 ? EndOfString(src, i) : ch == '\'' ? EndOfChar(src, i) : i;
+                if (end > i)
                 {
-                    sb.Append(' '); i++;
-                    while (i < n && src[i] != '\'' && src[i] != '\n')
-                    {
-                        if (src[i] == '\\' && i + 1 < n) { sb.Append("  "); i += 2; continue; }
-                        sb.Append(' '); i++;
-                    }
-                    if (i < n && src[i] == '\'') { sb.Append(' '); i++; }
+                    for (; i < end; i++) sb.Append(src[i] == '\n' ? '\n' : ' ');
                     continue;
                 }
                 sb.Append(ch);
                 i++;
             }
             return sb.ToString();
+        }
+
+        // The length of the prefix and the quote if a string starts here, otherwise 0.
+        static int StringStart(string src, int i)
+        {
+            int q = i;
+            while (q < src.Length && q < i + 2 && (src[q] == '$' || src[q] == '@')) q++;
+            return q < src.Length && src[q] == '"' ? q + 1 - i : 0;
+        }
+
+        // The position after a string. An interpolated one can contain code with strings of its own: $"{(on ? "a" : "b")}".
+        static int EndOfString(string src, int i)
+        {
+            int start = i;
+            i += StringStart(src, i);
+            bool verbatim = src.IndexOf('@', start, i - start) >= 0, interpolated = src.IndexOf('$', start, i - start) >= 0;
+            for (; i < src.Length; i++)
+            {
+                char ch = src[i], next = i + 1 < src.Length ? src[i + 1] : '\n';
+                if (ch == '\n' && !verbatim) return i; // not finished on its line
+                if (ch == '\\' && !verbatim && next != '\n') i++;
+                else if (ch == '"' && verbatim && next == '"') i++;
+                else if (ch == '"') return i + 1;
+                else if (ch == '{' && interpolated && next == '{') i++;
+                else if (ch == '{' && interpolated) i = EndOfHole(src, i, verbatim);
+            }
+            return src.Length;
+        }
+
+        // The last character of the {...} in an interpolated string.
+        static int EndOfHole(string src, int i, bool verbatim)
+        {
+            for (int depth = 0; i < src.Length; i++)
+            {
+                char ch = src[i], next = i + 1 < src.Length ? src[i + 1] : '\n';
+                if (ch == '\n' && !verbatim) return i - 1;
+                if (StringStart(src, i) > 0) i = EndOfString(src, i) - 1;
+                else if (ch == '\'') i = EndOfChar(src, i) - 1;
+                else if (ch == '/' && next == '*') i = Math.Max(i, src.IndexOf("*/", i + 2, StringComparison.Ordinal) + 1);
+                else if (ch == '{' || ch == '(' || ch == '[') depth++;
+                else if ((ch == '}' || ch == ')' || ch == ']') && --depth == 0) return i;
+                else if (ch == ':' && next == ':') i++; // global::
+                else if (ch == ':' && depth == 1)
+                {
+                    // The rest is a format such as #.## or mm':'ss.
+                    while (i + 1 < src.Length && src[i] != '}' && src[i + 1] != '"' && src[i + 1] != '\n') i++;
+                    return i;
+                }
+            }
+            return src.Length;
+        }
+
+        static int EndOfChar(string src, int i)
+        {
+            for (i++; i < src.Length && src[i] != '\n'; i++)
+            {
+                if (src[i] == '\'') return i + 1;
+                if (src[i] == '\\' && i + 1 < src.Length && src[i + 1] != '\n') i++;
+            }
+            return i;
+        }
+
+        static string MaskOf(string text)
+        {
+            string mask = MaskCommentsAndStrings(text);
+            if (mask.Count(c => c == '{') != mask.Count(c => c == '}'))
+                throw Invalid("The braces in this file do not balance: one is missing, or #if branches split them. So the end of a method cannot be told. Use unity_apply_text_edits.");
+            return mask;
         }
 
         static int MatchingBrace(string mask, int openIndex)
@@ -376,10 +440,13 @@ namespace UnityVibeOS
             throw Invalid("Unbalanced braces: could not find the closing '}' of the target block.");
         }
 
-        /// <summary>Find [start,end) of a method's full span (signature line through closing brace or expression-body ';').</summary>
-        static (int start, int end) FindMethodSpan(string text, string name, string className, int index)
+        /// <summary>
+        /// Finds a method: where the comments directly above it, its attributes and its signature begin,
+        /// and where it ends (after the closing brace, or the ';' of an expression body).
+        /// </summary>
+        static (int comments, int attributes, int signature, int end) FindMethod(string text, string name, string className, int index)
         {
-            string mask = MaskCommentsAndStrings(text);
+            string mask = MaskOf(text);
             int searchStart = 0, searchEnd = text.Length;
             if (!string.IsNullOrEmpty(className))
             {
@@ -388,9 +455,9 @@ namespace UnityVibeOS
             }
 
             // Candidate declarations: the method name immediately followed by '(' (or generic args then '('),
-            // not preceded by '.' (which would make it a call), found in real code (mask).
-            var rx = new Regex(@"(?<![\w.])" + Regex.Escape(name) + @"\s*(?:<[^>{}();]*>)?\s*\(", RegexOptions.None);
-            var candidates = new List<(int sigStart, int end)>();
+            // not preceded by '.' or 'new' (which would make it a call), found in real code (mask).
+            var rx = new Regex(@"(?<![\w.]|\bnew\s+)" + Regex.Escape(name) + @"\s*(?:<[^>{}();]*>)?\s*\(", RegexOptions.None);
+            var candidates = new List<(int comments, int attributes, int signature, int end)>();
             foreach (Match m in rx.Matches(mask))
             {
                 if (m.Index < searchStart || m.Index >= searchEnd) continue;
@@ -399,8 +466,15 @@ namespace UnityVibeOS
                 int parenClose = MatchingParen(mask, parenOpen);
                 if (parenClose < 0) continue;
                 // After the parameter list: optional 'where' constraints, then '{' (block body) or '=>' (expression body).
-                int j = parenClose + 1;
-                while (j < mask.Length && char.IsWhiteSpace(mask[j])) j++;
+                int j = SkipBlanks(mask, parenClose + 1);
+                // A constructor can pass its arguments on first.
+                var initializer = ConstructorInitializer.Match(mask, j);
+                if (initializer.Success)
+                {
+                    int close = MatchingParen(mask, initializer.Index + initializer.Length - 1);
+                    if (close < 0) continue;
+                    j = SkipBlanks(mask, close + 1);
+                }
                 // Skip generic constraints
                 while (j < searchEnd && mask[j] == 'w' && j + 5 < mask.Length && mask.Substring(j, 5) == "where")
                 {
@@ -418,30 +492,46 @@ namespace UnityVibeOS
                 }
                 else if (j + 1 < mask.Length && mask[j] == '=' && mask[j + 1] == '>')
                 {
-                    int semi = mask.IndexOf(';', j);
+                    int semi = EndOfExpression(mask, j);
                     if (semi < 0) continue;
                     methodEnd = semi + 1;
                 }
                 else continue; // not a method declaration (e.g. a call or a field initializer)
 
-                int sigStart = StartOfLine(text, DeclarationStart(mask, m.Index));
-                candidates.Add((sigStart, methodEnd));
+                int boundary = DeclarationBoundary(mask, m.Index);
+                int attributes = SkipBlanks(mask, boundary), signature = attributes;
+                while (mask[signature] == '[' && MatchingParen(mask, signature, '[', ']') is int bracket && bracket > 0) signature = SkipBlanks(mask, bracket + 1);
+                candidates.Add((StartOfComments(text, boundary, attributes), attributes, signature, methodEnd));
             }
 
             if (candidates.Count == 0)
                 throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", $"No method named '{name}'{(string.IsNullOrEmpty(className) ? "" : $" in class '{className}'")} found.");
-            if (candidates.Count > 1 && index <= 0 && GetMethodDisambiguationRequired(candidates))
+            if (candidates.Count > 1 && index <= 0)
                 throw new BridgeRouter.HandlerError("INVALID_ARGUMENT", $"{candidates.Count} methods named '{name}' (overloads). Pass 'index' (1-based) or 'className' to disambiguate.");
             int pick = index > 0 ? index - 1 : 0;
             if (pick < 0 || pick >= candidates.Count) throw Invalid($"index {index} out of range; {candidates.Count} match(es).");
-            return (candidates[pick].sigStart, candidates[pick].end);
+            var found = candidates[pick];
+            if (CutsPreprocessorBlock(text.Substring(found.comments, found.end - found.comments)))
+                throw Invalid($"The declaration of '{name}' shares an #if block with other code. Use unity_apply_text_edits for it.");
+            return found;
         }
 
-        static bool GetMethodDisambiguationRequired(List<(int, int)> candidates) => candidates.Count > 1;
+        // Whether an #if or its #endif lies outside of the text.
+        static bool CutsPreprocessorBlock(string text)
+        {
+            int depth = 0;
+            foreach (Match m in Regex.Matches(text, @"^[ \t]*#[ \t]*(if|elif|else|endif)\b", RegexOptions.Multiline))
+            {
+                if (m.Groups[1].Value == "if") depth++;
+                else if (depth == 0) return true;
+                else if (m.Groups[1].Value == "endif") depth--;
+            }
+            return depth > 0;
+        }
 
         static (int bodyOpen, int bodyClose) FindClassBody(string text, string mask, string className)
         {
-            var rx = new Regex(@"\b(?:class|struct|interface)\s+" + Regex.Escape(className) + @"\b");
+            var rx = new Regex(@"\b(?:class|struct|interface)\s+@?" + Regex.Escape(className) + @"\b");
             var m = rx.Match(mask);
             if (!m.Success) throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", $"No class/struct/interface named '{className}' found.");
             int brace = mask.IndexOf('{', m.Index);
@@ -450,58 +540,95 @@ namespace UnityVibeOS
             return (brace, close);
         }
 
-        static int EndOfClassInsertionPoint(string text, string className)
+        /// <summary>The closing brace of a class, by default of the one the file is about.</summary>
+        static int EndOfClass(string text, string className, string assetPath)
         {
-            string mask = MaskCommentsAndStrings(text);
-            int close;
-            if (!string.IsNullOrEmpty(className)) { close = FindClassBody(text, mask, className).bodyClose; }
-            else
+            string mask = MaskOf(text);
+            if (!string.IsNullOrEmpty(className)) return FindClassBody(text, mask, className).bodyClose;
+
+            var types = new List<(string name, int close)>();
+            foreach (Match m in Regex.Matches(mask, @"\b(?:class|struct|interface)\s+@?(\w+)"))
             {
-                // No class given: use the last top-level type's closing brace.
-                var rx = new Regex(@"\b(?:class|struct|interface)\s+\w+");
-                var matches = rx.Matches(mask);
-                if (matches.Count == 0) throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", "No class/struct/interface found to insert into. Pass 'className'.");
-                var last = matches[matches.Count - 1];
-                int brace = mask.IndexOf('{', last.Index);
-                if (brace < 0) throw Invalid("Could not find the class body to insert into.");
-                close = MatchingBrace(mask, brace);
+                if (types.Count > 0 && m.Index < types[types.Count - 1].close) continue; // nested, or a constraint
+                int open = mask.IndexOf('{', m.Index);
+                if (open >= 0) types.Add((m.Groups[1].Value, MatchingBrace(mask, open)));
             }
-            return StartOfLine(text, close);
+            if (types.Count == 0) throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", "No class/struct/interface found to insert into. Pass 'className'.");
+            string file = Path.GetFileNameWithoutExtension(assetPath);
+            foreach (var type in types)
+                if (types.Count == 1 || type.name == file) return type.close;
+            throw Invalid($"'{assetPath}' has several types ({string.Join(", ", types.Select(t => t.name))}). Pass 'className'.");
         }
 
         static (int start, int end) MatchAnchor(string text, string anchor, bool ignoreCase)
         {
             Regex rx;
-            try { rx = new Regex(anchor, RegexOptions.Multiline | (ignoreCase ? RegexOptions.IgnoreCase : RegexOptions.None)); }
+            try { rx = new Regex(anchor, RegexOptions.Multiline | (ignoreCase ? RegexOptions.IgnoreCase : RegexOptions.None), RegexTimeout); }
             catch (Exception e) { throw Invalid($"Invalid anchor regex: {e.Message}"); }
-            var m = rx.Match(text);
+            Match m;
+            try { m = rx.Match(text); }
+            catch (RegexMatchTimeoutException) { throw TooSlow(anchor); }
             if (!m.Success) throw new BridgeRouter.HandlerError("OBJECT_NOT_FOUND", $"Anchor /{anchor}/ did not match anything in the file.");
             return (m.Index, m.Index + m.Length);
         }
 
-        static int MatchingParen(string mask, int openIndex)
+        static int MatchingParen(string mask, int openIndex, char open = '(', char close = ')')
         {
             int depth = 0;
             for (int i = openIndex; i < mask.Length; i++)
             {
-                if (mask[i] == '(') depth++;
-                else if (mask[i] == ')') { depth--; if (depth == 0) return i; }
+                if (mask[i] == open) depth++;
+                else if (mask[i] == close) { depth--; if (depth == 0) return i; }
             }
             return -1;
         }
 
-        // Back up from a method-name match to the start of the declaration (after the previous
-        // statement/block boundary in masked code), so the returned span starts at the modifiers/return type.
-        static int DeclarationStart(string mask, int nameIndex)
+        // The ';' of an expression body, or -1. A lambda in it can contain statements of its own.
+        static int EndOfExpression(string mask, int index)
         {
-            int i = nameIndex - 1;
-            while (i >= 0)
+            for (int depth = 0; index < mask.Length && depth >= 0; index++)
+            {
+                char ch = mask[index];
+                if (ch == ';' && depth == 0) return index;
+                if (ch == '{' || ch == '(') depth++;
+                else if (ch == '}' || ch == ')') depth--;
+            }
+            return -1;
+        }
+
+        // Where the previous statement, block or brace ends. Brackets are passed over as a whole, because
+        // attributes can contain braces.
+        static int DeclarationBoundary(string mask, int nameIndex)
+        {
+            int depth = 0;
+            for (int i = nameIndex - 1; i >= 0; i--)
             {
                 char ch = mask[i];
-                if (ch == ';' || ch == '{' || ch == '}') return i + 1;
-                i--;
+                if (ch == ']') depth++;
+                else if (ch == '[') depth--;
+                else if (depth == 0 && (ch == ';' || ch == '{' || ch == '}')) return i + 1;
             }
             return 0;
+        }
+
+        static int SkipBlanks(string mask, int index)
+        {
+            while (index < mask.Length && char.IsWhiteSpace(mask[index])) index++;
+            return index;
+        }
+
+        // Whole lines of comments without a blank line in between, up to the end of the text.
+        static readonly Regex CommentLines = new Regex(@"^[ \t]*(?=/)(?:[ \t]*(?>//[^\n]*|/\*(?s:.*?)\*/[ \t]*\r?)\n)+\z", RegexOptions.Multiline, RegexTimeout);
+
+        // The comments directly above a declaration belong to it. One behind the previous member on its line does not.
+        static int StartOfComments(string text, int boundary, int declaration)
+        {
+            int line = StartOfLine(text, declaration);
+            int from = text.IndexOf('\n', boundary) + 1;
+            if (from <= 0 || from >= line) return declaration;
+            string between = text.Substring(from, line - from);
+            var comments = CommentLines.Match(between);
+            return comments.Success ? from + between.IndexOf('/', comments.Index) : declaration;
         }
 
         static int StartOfLine(string text, int index)
@@ -511,10 +638,29 @@ namespace UnityVibeOS
             return i;
         }
 
+        // The length of a comment that follows on the same line.
+        static int TrailingComment(string text, int index) => Regex.Match(text.Substring(index), @"\A[ \t]*//[^\r\n]*").Length;
+
+        // The start of the line if nothing but indentation stands in front of the position.
+        static int StartOfIndentation(string text, int index)
+        {
+            int line = StartOfLine(text, index);
+            return string.IsNullOrWhiteSpace(text.Substring(line, index - line)) ? line : index;
+        }
+
+        // Unity warns about files with mixed line endings, so new text takes on those of its file.
+        static string WithLineEndingsOf(string file, string newText)
+        {
+            int first = file.IndexOf('\n');
+            newText = newText.Replace("\r\n", "\n");
+            return first > 0 && file[first - 1] == '\r' ? newText.Replace("\n", "\r\n") : newText;
+        }
+
         // ---------- Shared helpers ----------
 
-        static IDictionary<string, object> WriteResult(string assetPath, string abs, string shaBefore, string oldText, string newText, bool preview, string summary, int editCount)
+        static IDictionary<string, object> WriteResult(string assetPath, string abs, byte[] before, string oldText, string newText, bool preview, string summary, int editCount)
         {
+            string shaBefore = Sha256(before);
             bool changed = !string.Equals(oldText, newText, StringComparison.Ordinal);
             if (preview)
             {
@@ -538,8 +684,11 @@ namespace UnityVibeOS
                     { "sha256Before", shaBefore }, { "sha256After", shaBefore }, { "changed", false }, { "editCount", editCount }, { "undoable", false }
                 };
             }
-            byte[] outBytes = Utf8NoBom.GetBytes(newText);
-            File.WriteAllBytes(abs, outBytes);
+            var (encoding, bom) = EncodingOf(before);
+            if (encoding == Latin1 && newText.Any(c => c > 255))
+                throw Invalid($"'{assetPath}' is not saved as UTF-8, and its encoding has no character for some of the new text. Convert the file to UTF-8 first.");
+            byte[] after = before.Take(bom).Concat(encoding.GetBytes(newText)).ToArray();
+            File.WriteAllBytes(abs, after);
             ImportPath(assetPath);
             return new Dictionary<string, object>
             {
@@ -547,11 +696,28 @@ namespace UnityVibeOS
                 { "summary", summary },
                 { "path", assetPath },
                 { "sha256Before", shaBefore },
-                { "sha256After", Sha256(outBytes) },
+                { "sha256After", Sha256(after) },
                 { "changed", true },
                 { "editCount", editCount },
                 { "undoable", false }
             };
+        }
+
+        static string Decode(byte[] bytes)
+        {
+            var (encoding, bom) = EncodingOf(bytes);
+            return encoding.GetString(bytes, bom, bytes.Length - bom);
+        }
+
+        // How a file is encoded, and the length of its byte order mark. Latin-1 has a character for every byte,
+        // so a script in an older encoding survives an edit.
+        static (Encoding encoding, int bom) EncodingOf(byte[] bytes)
+        {
+            if (bytes.Length > 1 && bytes[0] == 0xFF && bytes[1] == 0xFE) return (Encoding.Unicode, 2);
+            if (bytes.Length > 1 && bytes[0] == 0xFE && bytes[1] == 0xFF) return (Encoding.BigEndianUnicode, 2);
+            int bom = bytes.Length - StripBom(bytes).Length;
+            try { StrictUtf8.GetCharCount(bytes, bom, bytes.Length - bom); return (Utf8NoBom, bom); }
+            catch (DecoderFallbackException) { return (Latin1, bom); }
         }
 
         static void CheckPrecondition(IDictionary<string, object> p, string shaBefore)
@@ -580,6 +746,7 @@ namespace UnityVibeOS
             // Clamp to the end of this line (don't run past the newline into the next line).
             int lineEnd = text.IndexOf('\n', i);
             if (lineEnd < 0) lineEnd = text.Length;
+            else if (lineEnd > i && text[lineEnd - 1] == '\r') lineEnd--;
             if (offset > lineEnd) offset = lineEnd;
             return Math.Min(offset, text.Length);
         }
@@ -671,5 +838,8 @@ namespace UnityVibeOS
         }
 
         static BridgeRouter.HandlerError Invalid(string message) => new BridgeRouter.HandlerError("INVALID_ARGUMENT", message);
+
+        static BridgeRouter.HandlerError TooSlow(string pattern) => Invalid(
+            $"Regex /{pattern}/ was stopped after {RegexTimeout.TotalSeconds:0}s: it backtracks too much. Avoid nested quantifiers such as (a+)+ or anchor it more tightly.");
     }
 }

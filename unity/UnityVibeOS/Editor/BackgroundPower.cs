@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Reflection;
 using System.Runtime.InteropServices;
 
 namespace UnityVibeOS
@@ -12,10 +13,10 @@ namespace UnityVibeOS
     ///   • <see cref="KeepUnthrottled"/> — stop the OS from throttling a background app's CPU.
     ///     Windows demotes background processes into EcoQoS; macOS uses App Nap. Both get turned off
     ///     while keep-alive is on, so a woken editor runs at full speed instead of crawling.
-    ///   • <see cref="WakePump"/> — Windows only: when Unity is unfocused/minimised its message pump
-    ///     blocks and the editor stops ticking, so queued bridge work never runs until you click in.
-    ///     A benign WM_NULL post wakes it. macOS keeps ticking once App Nap is off, so this is a
-    ///     no-op there.
+    ///   • <see cref="WakePump"/> — get the editor to tick soon. On Windows the message pump of an
+    ///     unfocused/minimised Unity blocks, so queued bridge work never runs until you click in; a
+    ///     benign WM_NULL post wakes it. macOS keeps ticking once App Nap is off, but only every
+    ///     200 ms; Unity's own signal halves that.
     /// </summary>
     public static class BackgroundPower
     {
@@ -25,6 +26,16 @@ namespace UnityVibeOS
         static IntPtr _hwnd;          // cached Windows main window
         static IntPtr _macActivity;   // macOS App-Nap-off activity token
         const ulong MacUserInitiatedAllowingIdleSystemSleep = 0x00EFFFFFUL;
+
+        // Internal to Unity, unchanged and callable from any thread since 2021.3. Null if it ever goes away.
+        static readonly Action SignalTick = FindSignalTick();
+
+        static Action FindSignalTick()
+        {
+            var method = typeof(UnityEditor.EditorApplication).GetMethod(
+                "SignalTick", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+            return method == null ? null : (Action)Delegate.CreateDelegate(typeof(Action), method, false);
+        }
 
         /// <summary>Turn OS background CPU throttling off (<paramref name="on"/>=true) or back to default.</summary>
         public static void KeepUnthrottled(bool on)
@@ -37,14 +48,24 @@ namespace UnityVibeOS
             catch { /* API unavailable on this OS version — ignore */ }
         }
 
-        /// <summary>Wake a frozen (Windows) message pump so the editor runs a tick. No-op elsewhere.</summary>
+        public static bool NeedsWakePump => IsWindows;
+
+        /// <summary>Have an unfocused editor run its next tick as soon as it can.</summary>
         public static void WakePump()
         {
-            if (!IsWindows) return;
+            if (!IsWindows)
+            {
+                SignalTick?.Invoke();
+                return;
+            }
             try
             {
-                if (_hwnd == IntPtr.Zero) _hwnd = Process.GetCurrentProcess().MainWindowHandle;
-                if (_hwnd != IntPtr.Zero) PostMessage(_hwnd, 0x0000 /*WM_NULL*/, IntPtr.Zero, IntPtr.Zero);
+                if (_hwnd == IntPtr.Zero)
+                {
+                    using (var self = Process.GetCurrentProcess()) _hwnd = self.MainWindowHandle;
+                }
+                // A failed post means the window is gone (Unity recreated it), so look it up again next time.
+                if (_hwnd != IntPtr.Zero && !PostMessage(_hwnd, 0x0000 /*WM_NULL*/, IntPtr.Zero, IntPtr.Zero)) _hwnd = IntPtr.Zero;
             }
             catch { _hwnd = IntPtr.Zero; }
         }

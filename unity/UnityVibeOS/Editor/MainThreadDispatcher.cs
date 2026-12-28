@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Concurrent;
+using System.Threading;
 using UnityEditor;
+using UnityEditorInternal;
 
 namespace UnityVibeOS
 {
@@ -12,7 +14,9 @@ namespace UnityVibeOS
     [InitializeOnLoad]
     public static class MainThreadDispatcher
     {
+        const int FollowUpMs = 10;
         static readonly ConcurrentQueue<Action> Queue = new ConcurrentQueue<Action>();
+        static readonly AutoResetEvent Arrived = new AutoResetEvent(false);
 
         static MainThreadDispatcher()
         {
@@ -24,9 +28,10 @@ namespace UnityVibeOS
         {
             if (action == null) return;
             Queue.Enqueue(action);
+            Arrived.Set();
             // Wake the editor immediately so this work runs even if the window is unfocused/minimised
-            // and its loop is frozen (no-op when focused or off Windows). The threadpool timer in
-            // BackgroundKeepAlive is the always-on backstop.
+            // and its loop is slow or frozen. The threadpool timer in BackgroundKeepAlive is the
+            // always-on backstop on Windows.
             BackgroundPower.WakePump();
         }
 
@@ -46,19 +51,27 @@ namespace UnityVibeOS
             // actions still yields to keep the editor responsive.
             if (Queue.IsEmpty) return;
             PumpWatch.Restart();
-            int safety = 256;
-            while (safety-- > 0 && Queue.TryDequeue(out var action))
+            // An Editor in the background ticks only every 100 to 200 ms, so stay a moment for the request
+            // that usually follows an answer. While a game runs the next tick is close anyway.
+            bool away = !InternalEditorUtility.isApplicationActive && !EditorApplication.isPlaying;
+            int budgetMs = away ? 100 : 8;
+            do
             {
-                try
+                while (PumpWatch.ElapsedMilliseconds < budgetMs && Queue.TryDequeue(out var action))
                 {
-                    action();
+                    try
+                    {
+                        action();
+                    }
+                    catch (Exception e)
+                    {
+                        UnityEngine.Debug.LogError($"[UnityVibeOS] Main-thread action threw: {e}");
+                    }
                 }
-                catch (Exception e)
-                {
-                    UnityEngine.Debug.LogError($"[UnityVibeOS] Main-thread action threw: {e}");
-                }
-                if (PumpWatch.ElapsedMilliseconds >= 8) break;
             }
+            while (away && PumpWatch.ElapsedMilliseconds < budgetMs && Arrived.WaitOne(FollowUpMs));
+            // Out of time with work left: an unfocused Editor needs another nudge to come back for it.
+            if (!Queue.IsEmpty) BackgroundPower.WakePump();
         }
     }
 }
