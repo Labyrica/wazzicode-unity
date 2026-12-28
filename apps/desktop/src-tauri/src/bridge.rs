@@ -52,10 +52,13 @@ pub struct StatusUpdate {
 
 /// Minimal view of `Library/UnityVibeOS/bridge.json`.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Discovery {
     port: u16,
     #[serde(default)]
     host: Option<String>,
+    #[serde(default)]
+    project_path: Option<String>,
 }
 
 /// The running poll loop and the project it's polling.
@@ -283,7 +286,12 @@ fn ensure_response_project(response: &serde_json::Value, project: &Path) -> AppR
 fn read_discovery(project: &Path) -> Option<Discovery> {
     let raw = std::fs::read_to_string(project.join(DISCOVERY_REL)).ok()?;
     let d: Discovery = serde_json::from_str(&raw).ok()?;
-    if d.port == 0 {
+    // A copied Library folder brings along the address of the original project's Editor.
+    let copied = d
+        .project_path
+        .as_deref()
+        .is_some_and(|path| Path::new(path).exists() && !same_path(path, project));
+    if d.port == 0 || copied {
         return None;
     }
     Some(d)
@@ -296,11 +304,13 @@ fn project_name(project: &Path) -> String {
         .unwrap_or_else(|| project.display().to_string())
 }
 
-/// Case-insensitive, trailing-separator-normalized path compare — mirrors
-/// `samePath` in httpClient.ts.
+/// Case-insensitive, trailing-separator-normalized path compare that sees
+/// through symlinks — mirrors `samePath` in httpClient.ts.
 fn same_path(a: &str, project: &Path) -> bool {
     let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    let real = |p: &Path| crate::pathutil::canonicalize(p).map(|p| norm(&p.to_string_lossy()));
     norm(a) == norm(&project.to_string_lossy())
+        || matches!((real(Path::new(a)), real(project)), (Ok(a), Ok(b)) if a == b)
 }
 
 #[cfg(test)]
@@ -315,6 +325,28 @@ mod tests {
             Path::new("C:/Users/x/Game")
         ));
         assert!(!same_path("/Users/x/Other", Path::new("/Users/x/Game")));
+    }
+
+    #[test]
+    fn a_copied_library_folder_does_not_lead_to_the_original_project() {
+        let root = std::env::temp_dir().join(format!("uvibe-copy-{}", nanoid::nanoid!(8)));
+        let (original, copy) = (root.join("Game"), root.join("Game copy"));
+        for project in [&original, &copy] {
+            let discovery = project.join(DISCOVERY_REL);
+            std::fs::create_dir_all(discovery.parent().unwrap()).unwrap();
+            let address = serde_json::json!({ "port": 40123, "projectPath": original });
+            std::fs::write(&discovery, address.to_string()).unwrap();
+        }
+        assert!(read_discovery(&original).is_some());
+        assert!(read_discovery(&copy).is_none());
+
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&original, &link).unwrap();
+            assert!(read_discovery(&link).is_some());
+        }
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// Polls a bridge that gives these answers, one per request, and is then
