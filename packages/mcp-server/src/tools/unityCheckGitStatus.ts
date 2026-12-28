@@ -18,12 +18,17 @@ export interface GitStatusResult {
   unstaged: number;
   untracked: number;
   files?: Array<{ path: string; status: string }>;
+  /** Changed files beyond the listed ones; the counts above include them. */
+  filesOmitted?: number;
 }
+
+/** An uncommitted asset import runs to thousands of files, and unity_orient carries this list. */
+const MAX_LISTED_FILES = 50;
 
 export const unityCheckGitStatus: ToolDef<typeof InputShape, GitStatusResult> = {
   name: "unity_check_git_status",
   description:
-    "Reports whether the project directory is a git repository, current branch, ahead/behind upstream counts, and file change counts. Useful before any write tool to ensure changes are recoverable. Source: git.",
+    "Reports whether the project directory is a git repository, current branch, ahead/behind upstream counts, and file change counts. Useful before any write tool to ensure changes are recoverable.",
   requires: ["git", "filesystem"],
   inputShape: InputShape,
   async run(args, ctx) {
@@ -62,7 +67,8 @@ function runGitStatus(cwd: string): Promise<GitOutcome> {
   return new Promise((resolve) => {
     execFile(
       "git",
-      ["-C", cwd, "status", "--porcelain=v2", "--branch", "--untracked-files=all"],
+      // Without optional locks: this must not make a commit fail that the app or the user runs meanwhile.
+      ["--no-optional-locks", "-C", cwd, "status", "--porcelain=v2", "--branch", "--untracked-files=all"],
       { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
       (e, stdout) => {
         if (e) {
@@ -110,7 +116,8 @@ function parsePorcelainV2(stdout: string): GitStatusResult {
       const Y = xy[1] ?? ".";
       if (X !== ".") result.staged++;
       if (Y !== ".") result.unstaged++;
-      const path = parts.slice(8).join(" ");
+      // A rename carries its score before the path and the old path behind a tab.
+      const path = parts.slice(parts[0] === "2" ? 9 : 8).join(" ").split("\t")[0];
       result.files!.push({ path, status: xy });
     } else if (line.startsWith("? ")) {
       result.untracked++;
@@ -124,5 +131,10 @@ function parsePorcelainV2(stdout: string): GitStatusResult {
     }
   }
   result.clean = result.staged === 0 && result.unstaged === 0 && result.untracked === 0;
+  const omitted = result.files!.length - MAX_LISTED_FILES;
+  if (omitted > 0) {
+    result.files!.length = MAX_LISTED_FILES;
+    result.filesOmitted = omitted;
+  }
   return result;
 }

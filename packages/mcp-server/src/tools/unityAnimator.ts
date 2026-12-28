@@ -44,7 +44,7 @@ const SetParamShape = {
 export const unitySetAnimatorParameter: ToolDef<typeof SetParamShape, unknown> = {
   name: "unity_set_animator_parameter",
   description:
-    "Sets an Animator parameter at runtime (Bool/Float/Int) or fires/resets a Trigger — the quickest way to drive the Crow/fish animation and watch the result. Requires play mode (PLAY_MODE_REQUIRED otherwise). The parameter type is detected automatically; mismatches return INVALID_ARGUMENT.",
+    "Sets an Animator parameter at runtime (Bool/Float/Int) or fires/resets a Trigger — the quickest way to drive an animation and watch the result. Requires play mode (PLAY_MODE_REQUIRED otherwise). The parameter type is detected automatically; mismatches return INVALID_ARGUMENT.",
   requires: ["unity_bridge"],
   inputShape: SetParamShape,
   async run(args, ctx) {
@@ -90,7 +90,7 @@ const EditTransitionShape = {
 export const unityAnimatorEditTransition: ToolDef<typeof EditTransitionShape, EditResult> = {
   name: "unity_animator_edit_transition",
   description:
-    "Edits (or creates) a transition between two AnimatorController states: hasExitTime, exitTime, duration, offset and the condition list. Saves the controller asset. Gated by safetyMode (confirm/autopilot; asset target). Use unity_get_animator_state first to confirm exact state/parameter names.",
+    "Edits (or creates) a transition between two AnimatorController states: hasExitTime, exitTime, duration, offset and the condition list. Saves the controller asset. Use unity_get_animator_state first to confirm exact state/parameter names.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "asset",

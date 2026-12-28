@@ -10,7 +10,7 @@ const InputShape = {
 export const unityProjectSummary: ToolDef<typeof InputShape, ProjectSummary> = {
   name: "unity_project_summary",
   description:
-    "Returns Unity project metadata: Unity version, render pipeline, input system, build target, packages, product/company name. Source: unity_bridge.",
+    "Returns Unity project metadata: Unity version, render pipeline, input system, build target, packages, product/company name.",
   requires: ["unity_bridge"],
   inputShape: InputShape,
   async run(args, ctx) {

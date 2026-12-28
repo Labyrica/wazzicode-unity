@@ -17,6 +17,7 @@ import {
   readKnowledgeBase,
   withKnowledgeProjectLock,
   writeKnowledgeBase,
+  writeKnowledgeManifest,
 } from "./knowledge.js";
 
 export interface Brain {
@@ -85,23 +86,41 @@ async function generateBrainUnlocked(opts: BrainGenerationOptions): Promise<Brai
   return generateBrainFromScan(opts, detection, scan);
 }
 
-export async function ensureBrainCurrent(
+const queuedChecks = new Map<string, Promise<EnsureBrainCurrentResult>>();
+
+/**
+ * Bring the map up to date with the project's files. Calls made while a check still waits for its turn
+ * share it, so agents that research side by side do not each read and scan the project in sequence.
+ */
+export function ensureBrainCurrent(
   projectPath: string,
   opts: EnsureBrainCurrentOptions = {},
 ): Promise<EnsureBrainCurrentResult> {
-  return withKnowledgeProjectLock(projectPath, () => ensureBrainCurrentUnlocked(projectPath, opts));
+  const key = `${path.resolve(projectPath)}\u0000${opts.maxFiles ?? ""}`;
+  const queued = queuedChecks.get(key);
+  if (queued) return queued;
+  const leave = () => {
+    if (queuedChecks.get(key) === check) queuedChecks.delete(key);
+  };
+  const check: Promise<EnsureBrainCurrentResult> = withKnowledgeProjectLock(projectPath, () => {
+    leave(); // It looks at the files from here on, so a later call may need a newer look.
+    return ensureBrainCurrentUnlocked(projectPath, opts);
+  }).finally(leave);
+  queuedChecks.set(key, check);
+  return check;
 }
 
 async function ensureBrainCurrentUnlocked(
   projectPath: string,
   opts: EnsureBrainCurrentOptions,
 ): Promise<EnsureBrainCurrentResult> {
-  const existing = await readKnowledgeBase(projectPath);
-  if (!existing) return refresh(projectPath, opts.maxFiles, "absent");
-  const maxFiles = opts.maxFiles ?? existing.manifest.coverage.cap;
-  if (existing.manifest.dirty.value) {
-    return refresh(projectPath, maxFiles, "dirty");
-  }
+  const stored = await readKnowledgeBase(projectPath);
+  if (!stored) return refresh(projectPath, opts.maxFiles, "absent");
+  const maxFiles = opts.maxFiles ?? stored.manifest.coverage.cap;
+  const dirty = stored.manifest.dirty.value;
+  const existing: KnowledgeBase = dirty
+    ? { ...stored, manifest: { ...stored.manifest, dirty: { value: false, reasons: [] } } }
+    : stored;
   if (!(await knowledgeIndexIsCurrent(projectPath, existing))) {
     return refresh(projectPath, maxFiles, "incomplete");
   }
@@ -109,11 +128,13 @@ async function ensureBrainCurrentUnlocked(
   if (scan.coverage.sourceFingerprint !== existing.manifest.fingerprint.source) {
     const detection = await detectUnityProject(projectPath);
     const generated = await generateBrainFromScan({ projectPath, write: true, maxFiles }, detection, scan);
-    return { ...generated, refreshed: true, reason: "changed" };
+    return { ...generated, refreshed: true, reason: dirty ? "dirty" : "changed" };
   }
 
   const legacy = await readBrain(projectPath);
   if (!legacy) return refresh(projectPath, maxFiles, "incomplete");
+  // A tool changed something, but none of the files the map is made from.
+  if (dirty) await writeKnowledgeManifest(projectPath, existing.manifest);
   return {
     brain: legacy,
     knowledgeBase: existing,
@@ -176,7 +197,7 @@ async function generateBrainFromScan(
   scan: ProjectScan,
 ): Promise<BrainGenerationResult> {
   const brain = await buildBrainFromScan(opts.projectPath, detection, scan);
-  const { knowledgeBase } = await buildKnowledgeBase(opts.projectPath, brain, scan);
+  const { knowledgeBase, serialized } = await buildKnowledgeBase(opts.projectPath, brain, scan);
   const written: string[] = [];
   if (opts.write ?? true) {
     const dir = path.join(opts.projectPath, ".unity-vibe");
@@ -196,6 +217,7 @@ async function generateBrainFromScan(
       opts.projectPath,
       knowledgeBase,
       renderKnowledgeIndexMarkdown(knowledgeBase),
+      serialized,
     );
     written.push(...knowledgeWritten);
 

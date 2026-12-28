@@ -46,7 +46,7 @@ const isNonEmptyString = (key: string): ShapeCheck => (d) => {
 const ACCEPTANCE: Array<{ tool: string; args?: Record<string, unknown>; expectShape?: ShapeCheck }> = [
   { tool: "unity_project_summary", expectShape: isNonEmptyString("unityVersion") },
   { tool: "unity_get_open_scenes", expectShape: hasArray("scenes") },
-  { tool: "unity_get_scene_hierarchy", expectShape: hasArray("roots") },
+  { tool: "unity_get_scene_hierarchy", expectShape: hasArray("objects") },
   { tool: "unity_inspect_selected", expectShape: hasKey("hasSelection") },
   { tool: "unity_get_console_logs", expectShape: hasArray("logs") },
   { tool: "unity_wait_for_compile", expectShape: hasKey("isCompiling") },

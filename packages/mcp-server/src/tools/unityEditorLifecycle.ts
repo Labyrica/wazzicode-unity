@@ -1,7 +1,6 @@
 import { z } from "zod";
-import { loadConfig } from "@uvibe/safety";
+import { ProjectWriteLockError, loadConfig } from "@uvibe/safety";
 import {
-  ensureEditorRunning,
   installEditor,
   listInstalledEditors,
   readProjectVersion,
@@ -9,6 +8,8 @@ import {
 } from "@uvibe/unity-cli";
 import { ToolDef } from "../registry.js";
 import { err, ok } from "./_helpers.js";
+import { ensureEditor } from "./_editorReady.js";
+import { lockError } from "../execute.js";
 import { reportProgress } from "../interaction.js";
 
 /**
@@ -52,13 +53,19 @@ export const unityLaunchEditor: ToolDef<typeof LaunchInput, EnsureEditorResult> 
     const config = await loadConfig(ctx.projectPath);
     let step = 0;
     const started = Date.now();
-    const result = await ensureEditorRunning(ctx.projectPath, {
-      ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
-      waitForBridge: args.wait ?? true,
-      installMissingEditor: args.installMissingEditor ?? config.autoInstallEditor,
-      ...(config.unityCliPath ? { cliPath: config.unityCliPath } : {}),
-      onProgress: (message) => reportProgress(ctx, ++step, undefined, message),
-    });
+    let result: EnsureEditorResult;
+    try {
+      result = await ensureEditor(ctx, {
+        ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+        waitForBridge: args.wait ?? true,
+        installMissingEditor: args.installMissingEditor ?? config.autoInstallEditor,
+        ...(config.unityCliPath ? { cliPath: config.unityCliPath } : {}),
+        onProgress: (message) => reportProgress(ctx, ++step, undefined, message),
+      });
+    } catch (error) {
+      if (!(error instanceof ProjectWriteLockError)) throw error;
+      return lockError(error, ctx);
+    }
 
     if (result.outcome === "cli_unavailable") {
       return err("UNITY_CLI_UNAVAILABLE", result.message, { source: "unity_cli", durationMs: Date.now() - started }, {

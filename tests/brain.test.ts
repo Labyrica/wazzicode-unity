@@ -14,6 +14,7 @@ import {
   readKnowledgeBase,
   renderKnowledgeIndexMarkdown,
   scanProject,
+  withKnowledgeProjectLock,
 } from "@uvibe/project-brain";
 
 const FIXTURE = path.resolve("tests/fixtures/sample-unity-project");
@@ -230,6 +231,42 @@ describe("project-brain/knowledge store", () => {
     });
   });
 
+  it("ignores declarations and braces inside literals and comments, and keeps line numbers right", async () => {
+    await withFixture(async (projectPath) => {
+      await writeProjectFile(projectPath, "Assets/Scripts/Literals.cs", [
+        "public class Literals {",
+        '  string escaped = "class Fake1 { \\" still { text \\\\";',
+        '  string verbatim = @"C:\\dir\\ ""quoted""',
+        '    class Fake2 {";',
+        '  string interpolated = $"{escaped} class Fake3 {{";',
+        "  char brace = '{'; char quote = '\\''; char slash = '\\\\';",
+        "  /* class Fake4 {",
+        "  */ // class Fake5 {",
+        "  private class Nested { int hidden; }",
+        "  public void Last() { }",
+        "}",
+        "public class After { }",
+      ].join("\n"));
+      const { knowledgeBase } = await generateBrain({ projectPath, write: false });
+      const types = knowledgeBase.entities.filter((entity) =>
+        entity.kind === "type" && entity.path === "Assets/Scripts/Literals.cs");
+      expect(types.map((entity) => entity.name).sort()).toEqual(["After", "Literals", "Nested"]);
+
+      const literals = types.find((entity) => entity.name === "Literals")!;
+      const members = literals.facts.filter((fact) => fact.key === "memberSignature");
+      expect(members.map((fact) => [fact.value, fact.provenance.line])).toEqual([
+        ["string escaped", 2],
+        ["string verbatim", 3],
+        ["string interpolated", 5],
+        ["char brace", 6],
+        ["char quote", 6],
+        ["char slash", 6],
+        ["public void Last()", 10],
+      ]);
+      expect(types.find((entity) => entity.name === "After")!.facts[0].provenance.line).toBe(12);
+    });
+  });
+
   it("no-ops on a matching source fingerprint and refreshes changed, added, and removed scripts", async () => {
     await withFixture(async (projectPath) => {
       await generateBrain({ projectPath, write: true });
@@ -295,19 +332,33 @@ describe("project-brain/knowledge store", () => {
   it("marks dirty reasons and serializes concurrent refreshes into a valid clean store", async () => {
     await withFixture(async (projectPath) => {
       await generateBrain({ projectPath, write: true });
+      await writeProjectFile(projectPath, "Assets/Scripts/AudioManager.cs", "public class AudioManager { void Mute() {} }\n");
       const dirty = await markBrainDirty(projectPath, "Assets/Scripts/AudioManager.cs changed");
       expect(dirty?.dirty.value).toBe(true);
       expect(dirty?.dirty.reasons.at(-1)?.change).toContain("AudioManager.cs");
 
-      const results = await Promise.all([
+      const results = new Set(await Promise.all([
         ensureBrainCurrent(projectPath),
         ensureBrainCurrent(projectPath),
         ensureBrainCurrent(projectPath),
-      ]);
-      expect(results.filter((result) => result.refreshed)).toHaveLength(1);
-      expect(results.find((result) => result.refreshed)?.reason).toBe("dirty");
+      ]));
+      expect([...results].filter((result) => result.refreshed)).toHaveLength(1);
+      expect([...results].find((result) => result.refreshed)?.reason).toBe("dirty");
       const knowledge = await readKnowledgeBase(projectPath);
       expect(knowledge?.manifest.dirty).toEqual({ value: false, reasons: [] });
+    });
+  });
+
+  it("clears a dirty mark without rebuilding a map whose files did not change", async () => {
+    await withFixture(async (projectPath) => {
+      const { knowledgeBase: generated } = await generateBrain({ projectPath, write: true });
+      await markBrainDirty(projectPath, "unity_set_component_field: /Player");
+
+      const result = await ensureBrainCurrent(projectPath);
+      expect(result).toMatchObject({ refreshed: false, reason: "current", written: [] });
+      expect(result.knowledgeBase.manifest).toEqual(generated.manifest);
+      expect((await readKnowledgeBase(projectPath))?.manifest).toEqual(generated.manifest);
+      expect(await ensureBrainCurrent(projectPath)).toMatchObject({ refreshed: false, reason: "current" });
     });
   });
 
@@ -320,7 +371,7 @@ describe("project-brain/knowledge store", () => {
         "const root = process.argv.at(-1);",
         "const lock = path.join(root, '.unity-vibe', 'knowledge.lock');",
         "fs.mkdirSync(lock);",
-        "fs.writeFileSync(path.join(lock, 'owner.json'), JSON.stringify({ pid: process.pid, createdAt: Date.now(), token: 'child' }));",
+        "fs.writeFileSync(path.join(lock, 'owner.json'), JSON.stringify({ pid: process.pid, hostname: require('node:os').hostname(), createdAt: Date.now(), token: 'live-owner-token-0123456789' }));",
         "process.stdout.write('locked\\n');",
         "setTimeout(() => { fs.rmSync(lock, { recursive: true, force: true }); }, 450);",
       ].join("\n");
@@ -340,12 +391,22 @@ describe("project-brain/knowledge store", () => {
       await fs.mkdir(lockPath);
       await fs.writeFile(
         path.join(lockPath, "owner.json"),
-        JSON.stringify({ pid: 2_147_483_647, createdAt: Date.now(), token: "dead" }),
+        JSON.stringify({ pid: 2_147_483_647, hostname: os.hostname(), createdAt: Date.now(), token: "dead-owner-token-0123456789" }),
         "utf8",
       );
       const recovered = await markBrainDirty(projectPath, "recovered stale lock");
       expect(recovered?.dirty.reasons.at(-1)?.change).toBe("recovered stale lock");
       await expect(fs.access(lockPath)).rejects.toThrow();
+    });
+  });
+
+  it("recovers the map's lock from an owner whose pid now belongs to another process", async () => {
+    await withFixture(async (projectPath) => {
+      await writeProjectFile(projectPath, ".unity-vibe/knowledge.lock/owner.json", JSON.stringify({
+        pid: process.ppid, hostname: os.hostname(), createdAt: 1, token: "recycled-owner-token-0123456789",
+      }));
+      const run = withKnowledgeProjectLock(projectPath, async () => "ran", { staleMs: 200, timeoutMs: 10_000 });
+      await expect(run).resolves.toBe("ran");
     });
   });
 

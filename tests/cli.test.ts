@@ -1,14 +1,17 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { runInit, runBrain, runDoctor, runVerify, runMcpConfig, runInstallUnityPackage, runSetup, runAutonomy } from "@uvibe/cli";
+import { main, runInit, runBrain, runDoctor, runVerify, runMcpConfig, runInstallUnityPackage, runSetup, runAutonomy } from "@uvibe/cli";
 import type { GlobalOptions } from "../apps/cli/src/options.js";
 
 const FIXTURE = path.resolve("tests/fixtures/sample-unity-project");
 let workDir: string;
 
 beforeAll(async () => {
+  // Stands in for the Unity CLI, so no result depends on what this machine has installed: Node
+  // answers `--version` and fails every subcommand.
+  process.env.UVIBE_UNITY_CLI = process.execPath;
   workDir = await fs.mkdtemp(path.join(os.tmpdir(), "uvibe-cli-test-"));
   await copyDir(FIXTURE, workDir);
 });
@@ -20,6 +23,24 @@ afterAll(async () => {
 function g(extra: Partial<GlobalOptions> = {}): GlobalOptions {
   return { project: workDir, mock: true, json: false, ...extra };
 }
+
+describe("cli/output", () => {
+  it("exits only once a pipe has taken the whole output", async () => {
+    const order: string[] = [];
+    const write = vi.spyOn(process.stdout, "write").mockImplementation(((_text: string, done: () => void) => {
+      setTimeout(() => { order.push("written"); done(); }, 20);
+      return false;
+    }) as typeof process.stdout.write);
+    const exit = vi.spyOn(process, "exit").mockImplementation((code) => { order.push(`exit ${code}`); return undefined as never; });
+    try {
+      await main(["help"]);
+    } finally {
+      write.mockRestore();
+      exit.mockRestore();
+    }
+    expect(order).toEqual(["written", "exit 0"]);
+  });
+});
 
 describe("cli/init", () => {
   it("creates config.json, conventions.md, CLAUDE.md, and AGENTS.md", async () => {
@@ -234,6 +255,18 @@ describe("cli/mcp-config", () => {
     expect(commandLine).toMatch(/^command = '.*'$/);
     expect(commandLine).not.toContain("\\\\");
   });
+
+  it("quotes the codex one-liner, so a project called \"My project\" stays one argument", async () => {
+    const project = path.join(workDir, "My project");
+    const r = await runMcpConfig(g({ json: false, project }), {
+      command: "mcp-config",
+      positional: [],
+      flags: { target: "codex", bare: true },
+    });
+    expect(r.stdout).toContain(
+      `codex mcp add unity_vibe_os --env "UVIBE_PROJECT=${project}" -- uvibe serve\n`
+    );
+  });
 });
 
 describe("cli/setup", () => {
@@ -253,6 +286,9 @@ describe("cli/setup", () => {
         JSON.stringify({ dependencies: {} }, null, 2)
       );
       await fs.writeFile(path.join(tmp, "Assets", "Scenes", "Sample.unity"), "%YAML 1.1\n");
+      // A closed port: without this doctor probes the default one, where a real Editor may answer.
+      await fs.mkdir(path.join(tmp, "Library", "UnityVibeOS"), { recursive: true });
+      await fs.writeFile(path.join(tmp, "Library", "UnityVibeOS", "bridge.json"), JSON.stringify({ port: 1 }));
 
       const r = await runSetup(
         { project: tmp, mock: false, json: false },
@@ -321,6 +357,7 @@ describe("cli/init .gitignore", () => {
         ".unity-vibe/loop/",
         ".unity-vibe/studio/",
         ".unity-vibe/action_log.jsonl",
+        ".unity-vibe/write.lock*/",
         ".unity-vibe/snapshots/",
         ".unity-vibe/screenshots/",
       ]) {

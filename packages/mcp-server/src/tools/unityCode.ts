@@ -28,7 +28,7 @@ const ExecuteCodeShape = {
 export const unityExecuteCode: ToolDef<typeof ExecuteCodeShape, CodeExecResult> = {
   name: "unity_execute_code",
   description:
-    "Compiles and runs a C# snippet inside the Editor and returns its return value, captured logs, and any compile/runtime errors. Use for ad-hoc Editor automation with no dedicated tool. Studio makes this available automatically and protects the task with checkpoints and an action log. Needs Api Compatibility Level '.NET Framework'; otherwise prefer unity_create_script + unity_verify.",
+    "Compiles and runs a C# snippet inside the Editor and returns its return value, captured logs, and any compile/runtime errors. Use for ad-hoc Editor automation with no dedicated tool. EditorApplication.delayCall fires only once Unity's window has the focus, so do the work directly. Needs Api Compatibility Level '.NET Framework'; otherwise prefer unity_create_script + unity_verify.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "code",

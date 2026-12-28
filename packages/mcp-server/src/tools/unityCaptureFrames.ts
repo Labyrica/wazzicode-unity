@@ -18,8 +18,8 @@ import { reportProgress } from "../interaction.js";
 /**
  * Temporal capture: a short burst of Game-view frames instead of a single still, so motion —
  * animation, movement, timing, a transition that only looks wrong while it plays — is visible.
- * Unity drives the capture session and returns each frame with a perceptual hash; the hashes are
- * what let `returnImages:"changed"` spend context only on frames that actually differ.
+ * Unity drives the capture session and marks the frames that differ from the ones before, which is
+ * what lets `returnImages:"changed"` spend context only on those.
  */
 
 const InputShape = {
@@ -53,16 +53,10 @@ const InputShape = {
     .describe("Optional GameObject path of a Camera to render. Defaults to Camera.main, then any active enabled Camera."),
 };
 
-/**
- * Hamming distance (out of 64 bits) above which two frames count as visibly different. Low enough
- * that a moving character registers, high enough that encoder noise on a static scene does not.
- */
-const CHANGED_HAMMING_THRESHOLD = 4;
-
 interface BridgeFrame {
   index?: number;
   tMs?: number;
-  hash?: string;
+  changed?: boolean;
   imageBase64?: string;
 }
 
@@ -145,6 +139,14 @@ export const unityCaptureFrames: ToolDef<typeof InputShape, FrameCaptureResult> 
     }
 
     const captured = (last.data.frames ?? []).map(normalizeFrame);
+    if (captured.length === 0 && (last.data.droppedFrames ?? 0) > 0) {
+      return err(
+        "FEATURE_UNAVAILABLE",
+        'Unity rendered no Game view during the capture. It has to be the visible tab of its window: bring it up with EditorApplication.ExecuteMenuItem("Window/General/Game") through unity_execute_code. An Editor in batch mode has none.',
+        last.meta,
+        { requested }
+      );
+    }
     if (captured.length === 0) {
       return err(
         "MALFORMED_BRIDGE_RESPONSE",
@@ -163,7 +165,7 @@ export const unityCaptureFrames: ToolDef<typeof InputShape, FrameCaptureResult> 
     const frames: CapturedFrame[] = captured.map((frame, i) => ({
       index: frame.index,
       tMs: frame.tMs,
-      hash: frame.hash,
+      changed: frame.changed,
       returned: returnedIndexes.has(i),
       ...(returnedIndexes.has(i) ? { imageBase64: frame.imageBase64 } : {}),
       ...(savedPaths[i] ? { savedPath: savedPaths[i] } : {}),
@@ -211,7 +213,7 @@ const AWAIT_WINDOW_MS = 25_000;
 interface NormalizedFrame {
   index: number;
   tMs: number;
-  hash: string;
+  changed: boolean;
   imageBase64: string;
 }
 
@@ -219,60 +221,23 @@ function normalizeFrame(frame: BridgeFrame, i: number): NormalizedFrame {
   return {
     index: typeof frame.index === "number" ? frame.index : i + 1,
     tMs: typeof frame.tMs === "number" ? frame.tMs : 0,
-    hash: typeof frame.hash === "string" ? frame.hash : "",
+    changed: frame.changed !== false,
     imageBase64: typeof frame.imageBase64 === "string" ? frame.imageBase64 : "",
   };
 }
 
-/**
- * Which frames get an image block. "changed" always keeps the first frame (the baseline the rest
- * are read against) and then each frame far enough from the last one *returned* — comparing
- * against the last returned frame rather than the previous captured frame stops slow drift from
- * being dropped one imperceptible step at a time.
- */
+/** Which frames get an image block. The first one is always there, the others are read against it. */
 export function selectReturnedFrames(
-  frames: Array<{ hash: string; imageBase64: string }>,
+  frames: Array<{ changed: boolean; imageBase64: string }>,
   mode: "all" | "changed" | "none"
 ): Set<number> {
   const selected = new Set<number>();
   if (mode === "none") return selected;
-  const usable = frames.map((f, i) => ({ i, f })).filter(({ f }) => f.imageBase64.length > 0);
-  if (usable.length === 0) return selected;
-  if (mode === "all") {
-    for (const { i } of usable) selected.add(i);
-    return selected;
-  }
-  let reference = usable[0].f.hash;
-  selected.add(usable[0].i);
-  for (const { i, f } of usable.slice(1)) {
-    if (hammingDistance(reference, f.hash) <= CHANGED_HAMMING_THRESHOLD) continue;
-    selected.add(i);
-    reference = f.hash;
-  }
+  frames.forEach((frame, i) => {
+    if (frame.imageBase64.length === 0) return;
+    if (mode === "all" || frame.changed || selected.size === 0) selected.add(i);
+  });
   return selected;
-}
-
-/** Bit distance between two hex hashes. Unequal or unparseable hashes count as fully different. */
-export function hammingDistance(a: string, b: string): number {
-  if (a.length === 0 || b.length === 0 || a.length !== b.length) return Number.MAX_SAFE_INTEGER;
-  let distance = 0;
-  for (let i = 0; i < a.length; i++) {
-    const xa = Number.parseInt(a[i], 16);
-    const xb = Number.parseInt(b[i], 16);
-    if (Number.isNaN(xa) || Number.isNaN(xb)) return Number.MAX_SAFE_INTEGER;
-    distance += popcount4(xa ^ xb);
-  }
-  return distance;
-}
-
-function popcount4(nibble: number): number {
-  let n = nibble & 0xf;
-  let bits = 0;
-  while (n) {
-    bits += n & 1;
-    n >>= 1;
-  }
-  return bits;
 }
 
 function averageInterval(frames: NormalizedFrame[]): number {

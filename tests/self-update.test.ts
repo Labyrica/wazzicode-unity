@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +7,7 @@ import {
   ensureEditorPackageCurrent,
   installUnityPackage,
   readEditorPackageStatus,
+  resolvePackageSource,
 } from "@uvibe/unity-package";
 import { ensureUnityPackageCurrent, syncEditorPackage } from "@uvibe/mcp-server";
 import { refreshAgentInstructions } from "@uvibe/project-brain";
@@ -58,6 +59,16 @@ beforeEach(async () => {
 afterEach(async () => {
   delete process.env.UVIBE_UNITY_PACKAGE_SOURCE;
   if (workDir) await fs.rm(workDir, { recursive: true, force: true });
+});
+
+describe("unity-package/source", () => {
+  it("is found beside the bundled CLI, because the desktop app has no checkout", async () => {
+    delete process.env.UVIBE_UNITY_PACKAGE_SOURCE;
+    const resources = path.join(workDir, "resources");
+    expect(resolvePackageSource(null, resources)).toBeNull();
+    await writePackage(path.join(resources, "UnityVibeOS"), PRODUCT_VERSION);
+    expect(resolvePackageSource(null, resources)).toBe(path.join(resources, "UnityVibeOS"));
+  });
 });
 
 describe("unity-package/status", () => {
@@ -119,6 +130,15 @@ describe("unity-package/ensureEditorPackageCurrent", () => {
     expect(result.skipped).toBe("current");
   });
 
+  it("never replaces the copy of a newer server, or the two would swap it back and forth", async () => {
+    const [major, minor] = PRODUCT_VERSION.split(".").map(Number);
+    const newer = `${major}.${minor + 2}.0`;
+    await writePackage(path.join(project, "Packages", "com.uvibe.os"), newer);
+    const result = await ensureEditorPackageCurrent(project, { enabled: true });
+    expect(result).toMatchObject({ updated: false, skipped: "newer" });
+    expect((await readEditorPackageStatus(project)).version).toBe(newer);
+  });
+
   it("does nothing when the project has no package at all", async () => {
     const result = await ensureEditorPackageCurrent(project, { enabled: true });
     expect(result.updated).toBe(false);
@@ -131,6 +151,36 @@ describe("unity-package/ensureEditorPackageCurrent", () => {
     expect(result.updated).toBe(false);
     expect(result.skipped).toBe("disabled");
     expect((await readEditorPackageStatus(project)).version).toBe(STALE);
+  });
+
+  it("leaves one complete package when several servers start on a stale one", async () => {
+    const files = Array.from({ length: 40 }, (_, i) => `Tool${i}.cs`);
+    for (const file of files) await fs.writeFile(path.join(source, "Editor", file), `// ${file}\n`, "utf8");
+    const dest = path.join(project, "Packages", "com.uvibe.os");
+    for (let round = 0; round < 5; round++) {
+      await fs.rm(dest, { recursive: true, force: true });
+      await writePackage(dest, STALE);
+      const starts = await Promise.all(Array.from({ length: 4 }, () => ensureEditorPackageCurrent(project)));
+      expect(starts.map((start) => start.error).filter(Boolean)).toEqual([]);
+      expect((await fs.readdir(path.join(dest, "Editor"))).sort()).toEqual(["Bridge.cs", ...files].sort());
+      expect((await readEditorPackageStatus(project)).current).toBe(true);
+    }
+    expect((await fs.readdir(path.join(project, "Packages"))).sort()).toEqual(["com.uvibe.os", "manifest.json"]);
+    expect(await fs.readdir(path.join(project, ".unity-vibe", "cache"))).toEqual([]);
+  });
+
+  it("keeps the old package when the new one cannot be copied completely", async () => {
+    const dest = path.join(project, "Packages", "com.uvibe.os");
+    await writePackage(dest, STALE);
+    const copyFile = vi.spyOn(fs, "copyFile").mockRejectedValue(new Error("disk full"));
+    try {
+      const result = await ensureEditorPackageCurrent(project);
+      expect(result).toMatchObject({ updated: false, skipped: "failed", error: "disk full" });
+    } finally {
+      copyFile.mockRestore();
+    }
+    expect(await fs.readFile(path.join(dest, "Editor", "Bridge.cs"), "utf8")).toContain(STALE);
+    expect((await readEditorPackageStatus(project)).needsUpdate).toBe(true);
   });
 
   it("strips a stale absolute manifest entry while embedding", async () => {
@@ -244,7 +294,7 @@ describe("cli/mcp config staleness", () => {
 describe("agent instructions", () => {
   /** What a project set up before the Editor could be launched automatically still carries. */
   const OLD_BLOCK = [
-    "# CLAUDE.md — cosyrange",
+    "# CLAUDE.md — My Game",
     "",
     "My own notes about this game. Do not delete.",
     "",
@@ -279,6 +329,49 @@ describe("agent instructions", () => {
     expect(second.agentsMd).toBe("current");
   });
 
+  it("never shows another server a half-written file, which it would save back", async () => {
+    const file = path.join(project, "CLAUDE.md");
+    // Long enough that a plain write is still going on when the others read.
+    const notes = "One more line of my own notes.\n".repeat(60_000);
+    for (let round = 0; round < 5; round++) {
+      await fs.writeFile(file, notes + OLD_BLOCK, "utf8");
+      const starts = Array.from({ length: 6 }, async (_, i) => {
+        await new Promise((resolve) => setTimeout(resolve, i * 2));
+        await refreshAgentInstructions(project);
+      });
+      await Promise.all(starts);
+      const text = await fs.readFile(file, "utf8");
+      expect(text.startsWith(notes), `round ${round}`).toBe(true);
+      expect(text.endsWith("More of my notes.\n"), `round ${round}`).toBe(true);
+      expect(text.split("BEGIN unity-vibe-os"), `round ${round}`).toHaveLength(2);
+    }
+    expect((await fs.readdir(project)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+  });
+
+  it("writes through a linked CLAUDE.md, and leaves a read-only one alone", async () => {
+    const agents = path.join(project, "AGENTS.md");
+    const claude = path.join(project, "CLAUDE.md");
+    await fs.writeFile(agents, OLD_BLOCK, "utf8");
+    await fs.symlink("AGENTS.md", claude);
+    expect(await refreshAgentInstructions(project)).toEqual({ claudeMd: "updated", agentsMd: "current" });
+    expect((await fs.lstat(claude)).isSymbolicLink()).toBe(true);
+    expect(await fs.readFile(agents, "utf8")).toContain("unity_launch_editor");
+
+    await fs.writeFile(agents, OLD_BLOCK, "utf8");
+    await fs.chmod(agents, 0o444);
+    await expect(refreshAgentInstructions(project)).rejects.toThrow(/EACCES|EPERM/);
+    expect(await fs.readFile(agents, "utf8")).toBe(OLD_BLOCK);
+  });
+
+  it("copies a project path into the block literally", async () => {
+    const odd = path.join(workDir, "Game $& $1");
+    await fs.mkdir(odd);
+    await fs.writeFile(path.join(odd, "CLAUDE.md"), OLD_BLOCK, "utf8");
+    await refreshAgentInstructions(odd);
+    expect(await fs.readFile(path.join(odd, "CLAUDE.md"), "utf8")).toContain(`--project=${odd}\``);
+    expect((await refreshAgentInstructions(odd)).claudeMd).toBe("current");
+  });
+
   it("creates the files when a project has none", async () => {
     const outcome = await refreshAgentInstructions(project);
     expect(outcome.claudeMd).toBe("created");
@@ -310,5 +403,18 @@ describe("agent instructions", () => {
     const payload = JSON.parse(result.stdout!);
     expect(payload.projects[0].instructions.action).toBe("updated");
     expect(await fs.readFile(path.join(project, "CLAUDE.md"), "utf8")).toContain("unity_launch_editor");
+  });
+
+  it("reports any outdated block in --dry-run, without writing it", async () => {
+    const file = path.join(project, "CLAUDE.md");
+    await refreshAgentInstructions(project);
+    const outdated = (await fs.readFile(file, "utf8")).replace(/^8\. .*$/m, "8. An older rule.");
+    await fs.writeFile(file, outdated, "utf8");
+    const result = await runUpdate(
+      { project, mock: true, json: true },
+      { command: "update", positional: [], flags: { "dry-run": true } }
+    );
+    expect(JSON.parse(result.stdout!).projects[0].instructions.action).toBe("updated");
+    expect(await fs.readFile(file, "utf8")).toBe(outdated);
   });
 });

@@ -279,7 +279,7 @@ export function createMockBridgeClient(): BridgeClient {
         return {
           index: i + 1,
           tMs: i * intervalMs,
-          hash: mockFrameHash(phase),
+          changed: i === 0 || !staticScene,
           imageBase64: img.pngBase64,
         };
       });
@@ -442,6 +442,7 @@ export function createMockBridgeClient(): BridgeClient {
       applied: true,
       summary: "Created GameObject 'NewObject'",
       createdPath: "/NewObject",
+      instanceId: 1201,
       sceneDirtied: "Assets/Scenes/Sample.unity",
       undoable: true,
     }),
@@ -468,6 +469,7 @@ export function createMockBridgeClient(): BridgeClient {
       applied: true,
       summary: "Instantiated prefab 'Enemy' into the scene",
       createdPath: "/Enemy",
+      instanceId: 1202,
       sceneDirtied: "Assets/Scenes/Sample.unity",
       undoable: true,
     }),
@@ -533,7 +535,7 @@ export function createMockBridgeClient(): BridgeClient {
     "prefab.open": () => ({
       opened: true,
       assetPath: "Assets/Prefabs/Player.prefab",
-      rootName: "Player",
+      rootPath: "/Player",
       inPrefabMode: true,
     }),
     "prefab.save": () => ({
@@ -770,13 +772,4 @@ function clampInt(value: unknown, min: number, max: number, fallback: number): n
   const n = typeof value === "number" ? Math.round(value) : Number.NaN;
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, n));
-}
-
-/** 64-bit average hash as 16 hex chars, matching the Unity side's format. */
-function mockFrameHash(phase: number): string {
-  let hash = "";
-  for (let byte = 0; byte < 8; byte++) {
-    hash += (((phase * 37 + byte * 11) & 0xff) ^ 0x5a).toString(16).padStart(2, "0");
-  }
-  return hash;
 }

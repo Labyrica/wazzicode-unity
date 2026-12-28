@@ -32,7 +32,7 @@ const InputShape = {
 };
 
 interface EnvironmentResult extends EditorEnvironment {
-  hubProjects?: HubProject[];
+  hubProjects?: Array<Pick<HubProject, "title" | "path" | "version" | "renderPipeline">>;
   hubProjectsError?: string;
   /** Whether this project itself is known to the Hub — an unregistered project is invisible to `unity open <name>`. */
   registeredWithHub?: boolean;
@@ -61,7 +61,12 @@ export const unityEnvironment: ToolDef<typeof InputShape, EnvironmentResult> = {
     if (args.includeHubProjects && environment.cli.available) {
       const projects = await listHubProjects({ ...cliOpts, ...(args.refresh ? { force: true } : {}) });
       if (projects.ok) {
-        result.hubProjects = projects.data;
+        result.hubProjects = projects.data.map(({ title, path, version, renderPipeline }) => ({
+          title,
+          path,
+          version,
+          renderPipeline,
+        }));
         result.registeredWithHub = projects.data.some((project) => samePath(project.path, ctx.projectPath));
       } else {
         result.hubProjectsError = projects.message;

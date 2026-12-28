@@ -10,6 +10,8 @@ import { BRIDGE_METHODS, bridgeCall, ok, err } from "./_helpers.js";
  * official Unity manual/script reference for prose/usage guidance.
  */
 
+const DEFAULT_MEMBERS = 200;
+
 const ReflectShape = {
   action: z.enum(["search", "get_type", "get_member"]).describe("search types by name | list a type's members | get one member's signatures."),
   query: z.string().optional().describe("search: substring to match against type names."),
@@ -18,17 +20,18 @@ const ReflectShape = {
   scope: z.enum(["unity", "project", "packages", "all"]).optional().describe("search scope (default all)."),
   exact: z.boolean().optional().describe("search: exact name match only."),
   includeInherited: z.boolean().optional().describe("get_type: include inherited members (default false → declared only)."),
-  limit: z.number().int().optional().describe("Cap on results (default 50 search / 200 members)."),
+  limit: z.number().int().optional().describe(`Cap on results (default 50 search / ${DEFAULT_MEMBERS} members).`),
 };
 
 export const unityReflect: ToolDef<typeof ReflectShape, unknown> = {
   name: "unity_reflect",
   description:
-    "Introspects the live C# type system of the running Editor (every loaded assembly: this project's exact Unity + packages). action=search finds types by name; action=get_type lists a type's methods/properties/fields, base type & interfaces; action=get_member returns a member's full signatures incl. overloads. Use it to verify an API exists and read its real signature BEFORE writing C# — it is ground truth, unlike memory or docs that may lag your installed version.",
+    "Introspects the live C# type system of the running Editor (every loaded assembly: this project's exact Unity + packages). action=search finds types by name; action=get_type lists a type's methods/properties/fields, base type & interfaces; action=get_member returns a member's full signatures incl. overloads. Use it to verify an API exists and read its real signature BEFORE writing C# — it is ground truth, unlike memory or docs that may lag your installed version. '= …' marks an optional parameter; `truncated` names the lists that limit cut.",
   requires: ["unity_bridge"],
   inputShape: ReflectShape,
   async run(args, ctx) {
-    return bridgeCall(ctx.bridge, BRIDGE_METHODS.reflectQuery, {
+    const limit = args.limit && args.limit > 0 ? args.limit : DEFAULT_MEMBERS;
+    const env = await bridgeCall<Reflected>(ctx.bridge, BRIDGE_METHODS.reflectQuery, {
       action: args.action,
       query: args.query,
       type: args.type,
@@ -36,10 +39,69 @@ export const unityReflect: ToolDef<typeof ReflectShape, unknown> = {
       scope: args.scope ?? "all",
       exact: args.exact ?? false,
       includeInherited: args.includeInherited ?? false,
-      limit: args.limit ?? 0,
+      // Unity cuts the members of a type without saying so. Asking for one more shows that it did.
+      limit: args.action === "get_type" ? limit + 1 : args.limit,
     });
+    return env.ok ? { ...env, data: asDeclarations(env.data, limit) } : env;
   },
 };
+
+interface ReflectedMethod {
+  name: string;
+  returnType: string;
+  static: boolean;
+  parameters: Array<{ name: string; type: string; optional: boolean; params: boolean }>;
+}
+
+interface ReflectedMembers {
+  methods: ReflectedMethod[];
+  properties: Array<{ name: string; type: string; canRead: boolean; canWrite: boolean; static?: boolean }>;
+  fields: Array<{ name: string; type: string; static: boolean; const?: boolean }>;
+}
+
+/** What ReflectionBridge.cs answers to search, get_type and get_member. */
+type Reflected =
+  | { types: Array<{ fullName: string; kind: string; assembly: string }>; truncated: boolean }
+  | (ReflectedMembers & {
+      fullName: string;
+      kind: string;
+      assembly: string;
+      baseType: string | null;
+      interfaces: string[];
+      isAbstract: boolean;
+    })
+  | (ReflectedMembers & { type: string; member: string });
+
+/** One C# declaration per member. Unity sends each in parts, and a method's signature once more as text. */
+function asDeclarations(data: Reflected, limit: number) {
+  if ("types" in data) {
+    const types = data.types.map(({ kind, fullName, assembly }) => `${kind} ${fullName} (${assembly})`);
+    return { types, ...(data.truncated ? { truncated: true } : {}) };
+  }
+  const isEnum = "kind" in data && data.kind === "enum";
+  const members = {
+    methods: data.methods.map((method) => {
+      const parameters = method.parameters.map(({ name, type, optional, params }) =>
+        `${params ? "params " : ""}${type} ${name}${optional ? " = …" : ""}`);
+      return `${method.static ? "static " : ""}${method.returnType} ${method.name}(${parameters.join(", ")})`;
+    }),
+    properties: data.properties.map((property) =>
+      `${property.static ? "static " : ""}${property.type} ${property.name} { ${property.canRead ? "get; " : ""}${property.canWrite ? "set; " : ""}}`),
+    fields: data.fields.map((field) =>
+      isEnum ? field.name : `${field.const ? "const " : field.static ? "static " : ""}${field.type} ${field.name}`),
+  };
+  if (!("fullName" in data)) return { type: data.type, member: data.member, ...members };
+
+  const truncated = (["methods", "properties", "fields"] as const).filter((kind) => members[kind].length > limit);
+  for (const kind of truncated) members[kind].length = limit;
+  const parents = [data.baseType, ...data.interfaces].filter(Boolean).join(", ");
+  return {
+    type: `${data.isAbstract && data.kind === "class" ? "abstract " : ""}${data.kind} ${data.fullName}${parents ? ` : ${parents}` : ""}`,
+    assembly: data.assembly,
+    ...members,
+    ...(truncated.length > 0 ? { truncated } : {}),
+  };
+}
 
 interface DocsResult {
   query: string;

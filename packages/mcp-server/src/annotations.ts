@@ -47,6 +47,21 @@ const MUTATING_NON_WRITE = new Set<string>([
   "unity_run_tests_headless",
 ]);
 
+// Everything that changes the project or the one shared Editor runs alone, not only the writes: a
+// scene switch would redirect another agent's edits, and a write during a test run or a play session
+// spoils its verdict. These are the exceptions.
+const NEEDS_NO_PROJECT_LOCK = new Set<string>([
+  "unity_batch", // takes the lock for its whole run, when one of its operations needs it
+  "unity_generate_project_brain", // the project map has its own lock
+  "unity_manage_tools", // only this session's tool list
+  "unity_launch_editor", // takes the lock when it has to start an Editor
+  "unity_install_editor", // hours of download that never touch the project
+]);
+
+export function needsProjectLock(tool: AnyToolDef): boolean {
+  return (tool.write === true || MUTATING_NON_WRITE.has(tool.name)) && !NEEDS_NO_PROJECT_LOCK.has(tool.name);
+}
+
 // Writes that overwrite/erase or run code — hard to undo (no Unity Undo entry). Scene/prefab edits
 // are Undo-wrapped and additive, so they are NOT marked destructive — except deletes, which erase
 // existing state and warrant an approval prompt even though they're Undo-wrapped.

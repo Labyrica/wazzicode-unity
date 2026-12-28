@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import os from "node:os";
 import path from "node:path";
 import { promises as fsp } from "node:fs";
@@ -8,6 +8,7 @@ import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { allTools, buildContext, createServer } from "@uvibe/mcp-server";
 import type { BridgeClient } from "@uvibe/mcp-server";
 import type { BridgeMethod, BridgeResponse } from "@uvibe/core";
+import { createProgressReporter } from "../packages/mcp-server/src/interaction.js";
 
 /**
  * These exercise the MCP features Claude Code reads off the wire — tool `_meta`, tools/list
@@ -185,6 +186,36 @@ describe("mcp-server/progress notifications", () => {
       expect(seen.filter((n) => (n as { method: string }).method === "notifications/progress")).toEqual([]);
     } finally {
       await close();
+    }
+  });
+
+  it("repeats the last update while a long call is silent, always counting up, and stops with the call", () => {
+    vi.useFakeTimers();
+    try {
+      const sent: Array<{ progress: number; message?: string }> = [];
+      const progress = createProgressReporter({
+        _meta: { progressToken: 1 },
+        signal: new AbortController().signal,
+        sendNotification: async (notification) => {
+          sent.push(notification.params as { progress: number; message?: string });
+        },
+      })!;
+      progress.report({ progress: 1, message: "building StandaloneOSX…" });
+      vi.advanceTimersByTime(40 * 60_000);
+      expect(sent).toHaveLength(1 + 160);
+      expect(sent.every((update) => update.message === "building StandaloneOSX…")).toBe(true);
+
+      // A nested step that starts its own numbering again still moves the counter forward.
+      progress.report({ progress: 1, message: "signing…" });
+      expect(sent.at(-1)?.message).toBe("signing…");
+      for (let i = 1; i < sent.length; i++) expect(sent[i].progress).toBeGreaterThan(sent[i - 1].progress);
+
+      const total = sent.length;
+      progress.stop();
+      vi.advanceTimersByTime(60_000);
+      expect(sent).toHaveLength(total);
+    } finally {
+      vi.useRealTimers();
     }
   });
 

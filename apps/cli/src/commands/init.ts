@@ -13,6 +13,8 @@ const GITIGNORE_ENTRIES = [
   ".unity-vibe/loop/",
   ".unity-vibe/studio/",
   ".unity-vibe/action_log.jsonl",
+  ".unity-vibe/write.lock*/",
+  ".unity-vibe/knowledge.lock*/",
   ".unity-vibe/snapshots/",
   ".unity-vibe/screenshots/",
   // Unity CLI answers cached per machine, and headless test reports.

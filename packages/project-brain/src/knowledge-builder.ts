@@ -12,7 +12,9 @@ import {
   KnowledgeRelation,
   KnowledgeRelationKind,
   KnowledgeScope,
-  knowledgeContentFingerprint,
+  SerializedKnowledge,
+  serializeKnowledge,
+  serializedFingerprint,
   sha256,
 } from "./knowledge.js";
 
@@ -69,13 +71,18 @@ const MAX_MEMBER_SIGNATURES_PER_TYPE = 256;
 interface ParsedScript {
   path: string;
   scope: "first-party" | "package";
-  text: string;
-  masked: string;
   types: ParsedType[];
+}
+
+/** One source file with the offsets of its line starts, which turn an index into a line number. */
+interface SourceText {
+  text: string;
+  lineStarts: number[];
 }
 
 export interface KnowledgeBuildResult {
   knowledgeBase: KnowledgeBase;
+  serialized: SerializedKnowledge;
   readErrors: Array<{ path: string; message: string }>;
 }
 
@@ -153,7 +160,7 @@ export async function buildKnowledgeBase(
   entities.sort(compareEntities);
   relations.sort(compareRelations);
   const errors = [...scan.coverage.errors, ...readErrors].sort((a, b) => a.path.localeCompare(b.path));
-  const content = knowledgeContentFingerprint(entities, relations);
+  const serialized = serializeKnowledge(entities, relations);
   const manifest: KnowledgeManifest = {
     schemaVersion: KNOWLEDGE_SCHEMA_VERSION,
     generatedAt: observedAt,
@@ -187,12 +194,12 @@ export async function buildKnowledgeBase(
     fingerprint: {
       algorithm: "sha256",
       source: scan.coverage.sourceFingerprint,
-      content,
+      content: serializedFingerprint(serialized),
     },
     dirty: { value: false, reasons: [] },
   };
 
-  return { knowledgeBase: { manifest, entities, relations }, readErrors };
+  return { knowledgeBase: { manifest, entities, relations }, serialized, readErrors };
 }
 
 function projectFacts(brain: Brain, observedAt: number): KnowledgeFact[] {
@@ -347,13 +354,10 @@ async function readScripts(
     const values = await Promise.all(batch.map(async (scriptPath): Promise<ParsedScript | null> => {
       try {
         const text = await fs.readFile(path.join(projectPath, scriptPath), "utf8");
-        const masked = maskCSharp(text);
         return {
           path: scriptPath,
           scope: scriptPath.startsWith("Assets/") ? "first-party" : "package",
-          text,
-          masked,
-          types: parseTypes(scriptPath, text, masked),
+          types: parseTypes(scriptPath, sourceText(text), maskCSharp(text)),
         };
       } catch (error) {
         errors.push({ path: scriptPath, message: error instanceof Error ? error.message : String(error) });
@@ -365,7 +369,7 @@ async function readScripts(
   return result.sort((a, b) => a.path.localeCompare(b.path));
 }
 
-function parseTypes(scriptPath: string, text: string, masked: string): ParsedType[] {
+function parseTypes(scriptPath: string, source: SourceText, masked: string): ParsedType[] {
   const regex = /\b(class|struct|interface|enum|record(?:\s+(?:class|struct))?)\s+([A-Za-z_]\w*)(?:\s*<[^>{;\n]+>)?(?:\s*:\s*([^\n{]+))?\s*{/g;
   const drafts: TypeDeclarationDraft[] = [];
   let match: RegExpExecArray | null;
@@ -403,14 +407,11 @@ function parseTypes(scriptPath: string, text: string, masked: string): ParsedTyp
     const id = draft.id ?? typeEntityId(scriptPath, qualifiedName, draft.declarationIndex);
     const bodyStart = draft.openBrace < 0 ? draft.declarationIndex : draft.openBrace + 1;
     const bodyEnd = draft.closeBrace;
-    const line = lineNumberAt(text, draft.declarationIndex);
-    const baseTypes = splitBaseTypes(draft.baseClause).map((base) => ({
-      name: base,
-      line,
-      evidence: lineEvidence(text, draft.declarationIndex),
-    }));
+    const line = lineNumberAt(source, draft.declarationIndex);
+    const evidence = lineEvidence(source.text, draft.declarationIndex);
+    const baseTypes = splitBaseTypes(draft.baseClause).map((base) => ({ name: base, line, evidence }));
     const body = maskNestedDeclarations(masked, bodyStart, bodyEnd, draft, drafts);
-    const parsedMembers = parseMemberSignatures(body, text, bodyStart);
+    const parsedMembers = parseMemberSignatures(body, source, bodyStart);
     const members = selectMemberSignatures(parsedMembers);
     parsed.push({
       id,
@@ -424,9 +425,9 @@ function parseTypes(scriptPath: string, text: string, masked: string): ParsedTyp
       path: scriptPath,
       scope: scopeForPath(scriptPath),
       line,
-      evidence: lineEvidence(text, draft.declarationIndex),
+      evidence,
       body,
-      bodyStartLine: lineNumberAt(text, bodyStart),
+      bodyStartLine: lineNumberAt(source, bodyStart),
       members,
       memberSignatureCount: parsedMembers.length,
       memberSignaturesTruncated: parsedMembers.length > MAX_MEMBER_SIGNATURES_PER_TYPE,
@@ -507,16 +508,18 @@ function maskNestedDeclarations(
   owner: TypeDeclarationDraft,
   drafts: TypeDeclarationDraft[],
 ): string {
-  const body = masked.slice(bodyStart, bodyEnd).split("");
-  for (const nested of drafts.filter((candidate) => candidate.parent === owner)) {
+  let body = "";
+  let position = bodyStart;
+  for (const nested of drafts) {
+    if (nested.parent !== owner) continue;
     const declarationLineStart = masked.lastIndexOf("\n", nested.declarationIndex - 1) + 1;
-    const start = Math.max(0, declarationLineStart - bodyStart);
-    const end = Math.min(body.length, nested.closeBrace + 1 - bodyStart);
-    for (let index = start; index < end; index++) {
-      if (body[index] !== "\n") body[index] = " ";
-    }
+    const start = Math.max(position, declarationLineStart);
+    const end = Math.min(bodyEnd, nested.closeBrace + 1);
+    if (end <= start) continue;
+    body += masked.slice(position, start) + blank(masked.slice(start, end));
+    position = end;
   }
-  return body.join("");
+  return body + masked.slice(position, bodyEnd);
 }
 
 function addTypeRelations(
@@ -570,13 +573,12 @@ function addTypeRelations(
     }
 
     for (const [candidateName, position] of identifierPositions(type.body)) {
-      const candidates = bySimpleName.get(candidateName);
-      if (!candidates) continue;
-      if (candidates.length !== 1 || candidates[0].id === type.id) continue;
+      const target = resolveLocalType(candidateName, bySimpleName);
+      if (!target || target.qualifiedName === type.qualifiedName) continue;
       addRelation(relations, relationKeys, {
         kind: "references",
         from: type.id,
-        to: candidates[0].id,
+        to: target.id,
         provenance: csharpProvenance(
           type.path,
           position.line + type.bodyStartLine - 1,
@@ -620,7 +622,7 @@ function isIdentifierPart(code: number): boolean {
   return isIdentifierStart(code) || (code >= 48 && code <= 57);
 }
 
-function parseMemberSignatures(body: string, sourceText: string, sourceOffset: number): ParsedMember[] {
+function parseMemberSignatures(body: string, source: SourceText, sourceOffset: number): ParsedMember[] {
   const members: ParsedMember[] = [];
   let segmentStart = 0;
   for (let index = 0; index < body.length; index++) {
@@ -633,8 +635,8 @@ function parseMemberSignatures(body: string, sourceText: string, sourceOffset: n
       const absoluteIndex = sourceOffset + segmentStart + Math.max(0, leading);
       members.push({
         signature,
-        line: lineNumberAt(sourceText, absoluteIndex),
-        evidence: lineEvidence(sourceText, absoluteIndex),
+        line: lineNumberAt(source, absoluteIndex),
+        evidence: lineEvidence(source.text, absoluteIndex),
       });
     }
     if (terminator === "{") {
@@ -825,25 +827,46 @@ function normalizeTypeName(value: string): string {
   return match?.[1] ?? "";
 }
 
+/**
+ * The type a simple name stands for, or null when different types share it. The parts of a partial type
+ * are one type, which the part with the base list stands for.
+ */
 function resolveLocalType(name: string, bySimpleName: Map<string, ParsedType[]>): ParsedType | null {
   const values = bySimpleName.get(name);
-  return values?.length === 1 ? values[0] : null;
+  if (!values) return null;
+  const [first] = values;
+  if (values.length > 1 && !values.every((value) => value.partial && value.qualifiedName === first.qualifiedName)) {
+    return null;
+  }
+  return values.find((value) => value.baseTypes.length > 0) ?? first;
 }
 
 function findMatchingBrace(text: string, openIndex: number): number {
   if (openIndex < 0) return -1;
   let depth = 0;
   for (let index = openIndex; index < text.length; index++) {
-    if (text[index] === "{") depth++;
-    else if (text[index] === "}" && --depth === 0) return index;
+    const code = text.charCodeAt(index);
+    if (code === 123) depth++;
+    else if (code === 125 && --depth === 0) return index;
   }
   return -1;
 }
 
-function lineNumberAt(text: string, index: number): number {
-  let line = 1;
-  for (let i = 0; i < index; i++) if (text.charCodeAt(i) === 10) line++;
-  return line;
+function sourceText(text: string): SourceText {
+  const lineStarts = [0];
+  for (let index = text.indexOf("\n"); index >= 0; index = text.indexOf("\n", index + 1)) lineStarts.push(index + 1);
+  return { text, lineStarts };
+}
+
+function lineNumberAt({ lineStarts }: SourceText, index: number): number {
+  let low = 0;
+  let high = lineStarts.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (lineStarts[middle] <= index) low = middle + 1;
+    else high = middle;
+  }
+  return Math.max(1, low);
 }
 
 function lineEvidence(text: string, index: number): string {
@@ -853,60 +876,45 @@ function lineEvidence(text: string, index: number): string {
   return text.slice(start, end).trim().slice(0, 240);
 }
 
+/** Blanks comments and literals, keeping every offset and line break where it was. */
 function maskCSharp(text: string): string {
-  const chars = text.split("");
-  let state: "code" | "line" | "block" | "string" | "char" | "verbatim" = "code";
-  for (let i = 0; i < chars.length; i++) {
-    const current = chars[i];
-    const next = chars[i + 1];
-    if (state === "code") {
-      if (current === "/" && next === "/") {
-        chars[i] = chars[i + 1] = " ";
-        state = "line";
-        i++;
-      } else if (current === "/" && next === "*") {
-        chars[i] = chars[i + 1] = " ";
-        state = "block";
-        i++;
-      } else if (current === "@" && next === '"') {
-        chars[i] = chars[i + 1] = " ";
-        state = "verbatim";
-        i++;
-      } else if (current === '"') {
-        chars[i] = " ";
-        state = "string";
-      } else if (current === "'") {
-        chars[i] = " ";
-        state = "char";
-      }
-      continue;
-    }
-    if (current === "\n" && state === "line") {
-      state = "code";
-      continue;
-    }
-    if (current === "\n") continue;
-    chars[i] = " ";
-    if (state === "block" && current === "*" && next === "/") {
-      chars[i + 1] = " ";
-      state = "code";
-      i++;
-    } else if ((state === "string" || state === "char") && current === "\\") {
-      if (i + 1 < chars.length) chars[++i] = " ";
-    } else if (state === "string" && current === '"') {
-      state = "code";
-    } else if (state === "char" && current === "'") {
-      state = "code";
-    } else if (state === "verbatim" && current === '"') {
-      if (next === '"') {
-        chars[i + 1] = " ";
-        i++;
-      } else {
-        state = "code";
-      }
+  const opening = /\/\/|\/\*|@"|"|'/g;
+  let masked = "";
+  let position = 0;
+  for (let match = opening.exec(text); match; match = opening.exec(text)) {
+    const start = match.index;
+    const end = endOfMasked(text, match[0], start + match[0].length);
+    masked += text.slice(position, start) + blank(text.slice(start, end), match[0] === '"' || match[0] === "'");
+    position = end;
+    opening.lastIndex = end;
+  }
+  return masked + text.slice(position);
+}
+
+function endOfMasked(text: string, opening: string, from: number): number {
+  if (opening === "//") {
+    const newline = text.indexOf("\n", from);
+    return newline < 0 ? text.length : newline;
+  }
+  if (opening === "/*") {
+    const close = text.indexOf("*/", from);
+    return close < 0 ? text.length : close + 2;
+  }
+  const quote = opening === "'" ? 39 : 34;
+  for (let index = from; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+    if (opening !== '@"' && code === 92) index++;
+    else if (code === quote) {
+      if (opening !== '@"' || text.charCodeAt(index + 1) !== 34) return index + 1;
+      index++;
     }
   }
-  return chars.join("");
+  return text.length;
+}
+
+function blank(text: string, escapes = false): string {
+  // An escaped line break inside a literal is blanked like any other escaped character.
+  return (escapes ? text.replace(/\\[\s\S]/g, "  ") : text).replace(/[^\n]+/g, (run) => " ".repeat(run.length));
 }
 
 function compareEntities(a: KnowledgeEntity, b: KnowledgeEntity): number {

@@ -35,7 +35,8 @@ export interface EditorPackageStatus {
   /**
    * True only when we both know it is stale *and* can fix it by re-copying. A symlink or a
    * `file:` manifest reference resolves to the source tree itself: if that reads as stale, the
-   * source is what's old, and overwriting it would be wrong.
+   * source is what's old, and overwriting it would be wrong. A newer copy stays too: the app and
+   * a repo checkout can serve one project, and would otherwise swap the package back and forth.
    */
   needsUpdate: boolean;
   serverVersion: string;
@@ -102,7 +103,7 @@ export async function readEditorPackageStatus(projectPath: string): Promise<Edit
       ...(manifestRef !== undefined ? { manifestRef } : {}),
       installMode: mode,
       ...(current !== undefined ? { current } : {}),
-      needsUpdate: mode === "embedded" && current === false,
+      needsUpdate: mode === "embedded" && version !== undefined && current === false && !isNewer(version, PRODUCT_VERSION),
       serverVersion: PRODUCT_VERSION,
     };
   }
@@ -113,4 +114,10 @@ export async function readEditorPackageStatus(projectPath: string): Promise<Edit
     needsUpdate: false,
     serverVersion: PRODUCT_VERSION,
   };
+}
+
+function isNewer(version: string, than: string): boolean {
+  const [left, right] = [version, than].map((text) => text.split(".").map((part) => Number.parseInt(part, 10)));
+  const index = left.findIndex((part, i) => part !== right[i]);
+  return index >= 0 && left[index] > right[index];
 }

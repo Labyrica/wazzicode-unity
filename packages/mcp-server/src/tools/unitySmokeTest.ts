@@ -14,7 +14,7 @@ import {
   unityExitPlayMode,
   unityGetPlayModeStatus,
 } from "./unityPlayMode.js";
-import { unityGetConsoleLogs } from "./unityGetConsoleLogs.js";
+import { CONSOLE_CAPACITY, joinRepeats, readConsoleLogs } from "./unityGetConsoleLogs.js";
 import { unityGetPerformanceStats } from "./unityGetPerformanceStats.js";
 import { unityCaptureGameView } from "./unityCaptureGameView.js";
 
@@ -203,10 +203,10 @@ export const unitySmokeTest: ToolDef<typeof InputShape, SmokeTestResult> = {
             )
           : undefined;
         const consoleCapture = await capture(() =>
-          unityGetConsoleLogs.run(
+          readConsoleLogs(
             {
               level: "error",
-              limit: CONSOLE_RESULT_LIMIT,
+              limit: CONSOLE_CAPACITY,
               sinceTimestamp: consoleSince,
               detailLevel: "full",
             },
@@ -493,10 +493,10 @@ export const unitySmokeTest: ToolDef<typeof InputShape, SmokeTestResult> = {
     }
 
     const postCleanupConsole = await capture(() =>
-      unityGetConsoleLogs.run(
+      readConsoleLogs(
         {
           level: "error",
-          limit: CONSOLE_RESULT_LIMIT,
+          limit: CONSOLE_CAPACITY,
           sinceTimestamp: consoleSince,
           detailLevel: "full",
         },
@@ -547,7 +547,7 @@ export const unitySmokeTest: ToolDef<typeof InputShape, SmokeTestResult> = {
       ...(initialPlayState ? { initialPlayState } : {}),
       checks,
       reasons: unique(reasons),
-      ...(consoleResult ? { console: consoleResult } : {}),
+      ...(consoleResult ? { console: listedConsole(consoleResult) } : {}),
       ...(performanceResult ? { performance: performanceResult } : {}),
       ...(screenshot ? { screenshot } : {}),
     };
@@ -588,6 +588,11 @@ function summarizeScreenshot(data: ScreenshotResult): ScreenshotSummary {
   };
 }
 
+function listedConsole(result: ConsoleLogsResult): ConsoleLogsResult {
+  const { logs, truncated } = joinRepeats(result.logs, CONSOLE_RESULT_LIMIT);
+  return { ...result, logs, truncated: result.truncated || truncated };
+}
+
 function mergeConsoleResults(
   beforeCleanup: ConsoleLogsResult | undefined,
   afterCleanup: ConsoleLogsResult
@@ -600,10 +605,9 @@ function mergeConsoleResults(
     seen.add(key);
     return true;
   });
-  const clipped = logs.length > CONSOLE_RESULT_LIMIT;
   return {
-    logs: logs.slice(-CONSOLE_RESULT_LIMIT),
-    truncated: beforeCleanup.truncated || afterCleanup.truncated || clipped,
+    logs,
+    truncated: beforeCleanup.truncated || afterCleanup.truncated,
     bufferSize: Math.max(beforeCleanup.bufferSize, afterCleanup.bufferSize),
     ...(afterCleanup.fallback !== undefined
       ? { fallback: afterCleanup.fallback }

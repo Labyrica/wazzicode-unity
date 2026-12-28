@@ -1,23 +1,81 @@
 import { ToolEnvelope, err } from "@uvibe/core";
 import { markBrainDirty } from "@uvibe/project-brain";
-import { appendAction, createSnapshot, gateTool, loadConfig } from "@uvibe/safety";
+import {
+  ProjectWriteLockError,
+  type ProjectWriteLockOptions,
+  appendAction,
+  createSnapshot,
+  gateTool,
+  loadConfig,
+  withProjectWriteLock,
+} from "@uvibe/safety";
+import { needsProjectLock } from "./annotations.js";
+import { reportProgress } from "./interaction.js";
 import { AnyToolDef, ToolContext } from "./registry.js";
 
 /**
  * Execute a tool with the full safety contract applied. Write tools are gated by safetyMode /
- * per-target flags, optionally snapshotted, and recorded to the action log. Non-write tools (and
- * everything in mock mode) run directly. This is the single execution path shared by the MCP
- * request handler and unity_batch, so gating/logging can never be bypassed by composing tools.
+ * per-target flags, optionally snapshotted, and recorded to the action log. They and the tools that
+ * disturb the shared Editor run one at a time per project; everything else (and everything in mock
+ * mode) runs directly. This is the single execution path shared by the MCP request handler and
+ * unity_batch, so gating/logging can never be bypassed by composing tools.
  */
 export async function executeTool(
   tool: AnyToolDef,
   args: Record<string, unknown>,
-  ctx: ToolContext
+  ctx: ToolContext,
+  options: { writeLock?: ProjectWriteLockOptions } = {}
 ): Promise<ToolEnvelope<unknown>> {
-  if (tool.write && !ctx.configMockMode) {
-    return runGatedWrite(tool, args, ctx);
+  if (ctx.configMockMode) return tool.run(args as never, ctx);
+  const run = (): Promise<ToolEnvelope<unknown>> =>
+    tool.write ? runGatedWrite(tool, args, ctx) : tool.run(args as never, ctx);
+  const env = needsProjectLock(tool)
+    ? await holdingProject(ctx, tool.name, run, options.writeLock)
+    : await run();
+  // After the lock is released: the map has its own lock, which a refresh can hold for seconds.
+  if (tool.write && env.ok && shouldInvalidateKnowledge(tool, args, env.data)) {
+    await safeMarkKnowledgeDirty(ctx.projectPath, describeKnowledgeChange(tool, args));
   }
-  return tool.run(args as never, ctx);
+  return env;
+}
+
+/** Run `operation` while no other call, in this server or another, changes the project or its Editor. */
+export async function holdingProject(
+  ctx: ToolContext,
+  name: string,
+  operation: () => Promise<ToolEnvelope<unknown>>,
+  options: ProjectWriteLockOptions = {}
+): Promise<ToolEnvelope<unknown>> {
+  let waited = false;
+  const waiting = setTimeout(() => {
+    waited = true;
+    reportProgress(ctx, 0, undefined, "waiting for another operation on this project to finish…");
+  }, 1_000);
+  try {
+    return await withProjectWriteLock(
+      ctx.projectPath,
+      () => {
+        clearTimeout(waiting);
+        if (waited) reportProgress(ctx, 0, undefined, `running ${name}…`);
+        return operation();
+      },
+      { operation: name, signal: ctx.signal, ...options }
+    );
+  } catch (error) {
+    if (!(error instanceof ProjectWriteLockError)) throw error;
+    return lockError(error, ctx);
+  } finally {
+    clearTimeout(waiting);
+  }
+}
+
+export function lockError(error: ProjectWriteLockError, ctx: ToolContext): ToolEnvelope<never> {
+  return err(
+    error.kind === "timeout" ? "PROJECT_BUSY" : "INTERNAL_ERROR",
+    error.message,
+    { source: ctx.bridge.source },
+    error.holder ? { holder: error.holder } : undefined
+  );
 }
 
 async function runGatedWrite(
@@ -65,9 +123,6 @@ async function runGatedWrite(
         ? (env.data as { summary: string }).summary
         : undefined,
   });
-  if (env.ok && shouldInvalidateKnowledge(tool, parsed, env.data)) {
-    await safeMarkKnowledgeDirty(ctx.projectPath, describeKnowledgeChange(tool, parsed));
-  }
   return env;
 }
 

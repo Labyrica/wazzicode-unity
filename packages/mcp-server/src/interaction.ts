@@ -1,3 +1,6 @@
+import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
+import type { ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
+
 /**
  * Per-call client interaction channels (MCP progress notifications and elicitation), kept out of
  * the tool signatures. `createServer` builds these from the request's `extra` and puts them on a
@@ -32,6 +35,46 @@ export type ConfirmElicitor = (request: {
 export interface InteractionContext {
   onProgress?: ProgressReporter;
   confirmWithUser?: ConfirmElicitor;
+  /** Aborts when the client cancels the call; nobody receives the result after that. */
+  signal?: AbortSignal;
+}
+
+const KEEP_ALIVE_MS = 15_000;
+
+/** The progress channel of one in-flight call. It must be stopped when the call ends. */
+export interface CallProgress {
+  report: ProgressReporter;
+  stop: () => void;
+}
+
+/**
+ * MCP progress is opt-in: without a progressToken from the client this returns undefined and every
+ * reportProgress call is a no-op.
+ *
+ * Claude Code kills calls that stay silent for 30 minutes, which a player build or a wait for another
+ * agent can do legitimately, so the last update is repeated while nothing new happens.
+ */
+export function createProgressReporter(
+  extra: Pick<RequestHandlerExtra<ServerRequest, ServerNotification>, "_meta" | "sendNotification" | "signal">
+): CallProgress | undefined {
+  const progressToken = extra._meta?.progressToken;
+  if (progressToken === undefined) return undefined;
+  let last: Parameters<ProgressReporter>[0] = { progress: 0, message: "working…" };
+  let sent = Number.NEGATIVE_INFINITY;
+  const report: ProgressReporter = (update) => {
+    last = update;
+    if (extra.signal.aborted) return;
+    // The protocol requires every value to be higher than the one before it.
+    sent = update.progress > sent ? update.progress : sent + 0.001;
+    void extra
+      .sendNotification({ method: "notifications/progress", params: { progressToken, ...update, progress: sent } })
+      .catch(() => {
+        // A dropped progress notification must never fail the tool call itself.
+      });
+  };
+  const keepAlive = setInterval(() => report(last), KEEP_ALIVE_MS);
+  keepAlive.unref();
+  return { report, stop: () => clearInterval(keepAlive) };
 }
 
 export function reportProgress(

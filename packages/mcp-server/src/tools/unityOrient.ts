@@ -1,10 +1,6 @@
 import { z } from "zod";
-import { ToolEnvelope } from "@uvibe/core";
-import {
-  ensureBrainCurrent,
-  queryBrain,
-  readKnowledgeBase,
-} from "@uvibe/project-brain";
+import { OpenScenesResult, ToolEnvelope } from "@uvibe/core";
+import { ensureBrainCurrent, queryKnowledgeBase } from "@uvibe/project-brain";
 import {
   projectBrainQuery,
   projectKnowledgeManifest,
@@ -14,12 +10,13 @@ import { BRIDGE_METHODS, bridgeCall, ok } from "./_helpers.js";
 import { autoLaunchEditor } from "./_editorReady.js";
 import { syncEditorPackage } from "../selfUpdate.js";
 import { unityCheckGitStatus } from "./unityCheckGitStatus.js";
+import { unityGetConsoleLogs } from "./unityGetConsoleLogs.js";
 
 /**
  * One-call session bootstrap. Instead of Claude making 6 separate round trips to understand the
  * project at the start of a task, unity_orient fans them out in parallel and returns a single
  * compact snapshot: identity, open scenes, current selection, compile status, recent problems, git
- * state, and project-brain freshness. Read-only; every section degrades gracefully to an error
+ * state, and the project map's coverage. Read-only; every section degrades gracefully to an error
  * marker if the bridge or git is unavailable, so a partial answer is still useful.
  */
 
@@ -40,7 +37,7 @@ const InputShape = {
 export const unityOrient: ToolDef<typeof InputShape, unknown> = {
   name: "unity_orient",
   description:
-    "Session bootstrap: refreshes the maintained project map and returns live Unity summary, open scenes, selection, compile status, recent problems, git status, knowledge coverage/freshness, and task-relevant map matches in ONE call. Pass the user's current request as task and call this first. Read-only.",
+    "Session bootstrap: refreshes the maintained project map and returns live Unity summary, open scenes, selection, compile status, recent problems, git status, map coverage, and task-relevant map matches in ONE call. Pass the user's current request as task and call this first. Read-only.",
   requires: ["unity_bridge", "git", "project_brain"],
   inputShape: InputShape,
   async run(args, ctx) {
@@ -72,33 +69,23 @@ export const unityOrient: ToolDef<typeof InputShape, unknown> = {
     };
 
     const knowledgePromise = (async () => {
-      await ensureBrainCurrent(ctx.projectPath);
-      const knowledge = await readKnowledgeBase(ctx.projectPath);
-      if (!knowledge) throw new Error("project map is unavailable after refresh");
-      const relevantQuery = args.task
-        ? await queryBrain(ctx.projectPath, { query: args.task, limit: 6 })
-        : undefined;
-      const manifest = projectKnowledgeManifest(knowledge.manifest);
+      const { knowledgeBase: knowledge } = await ensureBrainCurrent(ctx.projectPath);
       return {
-        exists: true as const,
-        ageMs: Math.max(0, Date.now() - knowledge.manifest.generatedAt),
-        stale: knowledge.manifest.dirty.value,
-        manifest,
-        relevant: relevantQuery
-          ? projectBrainQuery(relevantQuery, { knowledge, queryLimit: 6 })
+        ...projectKnowledgeManifest(knowledge.manifest),
+        relevant: args.task
+          ? projectBrainQuery(queryKnowledgeBase(knowledge, { query: args.task, limit: 6 }))
           : undefined,
       };
     })().catch((error: unknown) => ({
-      exists: false as const,
       unavailable: error instanceof Error ? error.message : String(error),
     }));
 
     const [summary, scenes, selection, compile, problems, git, knowledge, health] = await Promise.all([
       bridgeCall(ctx.bridge, BRIDGE_METHODS.systemSummary),
-      bridgeCall(ctx.bridge, BRIDGE_METHODS.sceneGetOpenScenes),
+      bridgeCall<OpenScenesResult>(ctx.bridge, BRIDGE_METHODS.sceneGetOpenScenes),
       bridgeCall(ctx.bridge, BRIDGE_METHODS.selectionInspect, { includeFields: false }),
       bridgeCall(ctx.bridge, BRIDGE_METHODS.compileStatus),
-      bridgeCall(ctx.bridge, BRIDGE_METHODS.consoleGetLogs, { level: "warning_or_error", limit: problemLimit }),
+      unityGetConsoleLogs.run({ level: "warning_or_error", limit: problemLimit }, ctx),
       unityCheckGitStatus.run({}, ctx),
       knowledgePromise,
       ctx.bridge.health?.() ?? Promise.resolve(null),
@@ -106,7 +93,14 @@ export const unityOrient: ToolDef<typeof InputShape, unknown> = {
 
     const bridgeReachable = summary.ok;
     if (!bridgeReachable) warnings.push("Unity bridge not reachable — open the Editor for live state.");
-    if (!knowledge.exists) warnings.push(`Project map unavailable — ${knowledge.unavailable}`);
+    if ("unavailable" in knowledge) warnings.push(`Project map unavailable — ${knowledge.unavailable}`);
+
+    const openPrefab = scenes.ok ? scenes.data.openPrefab : undefined;
+    if (openPrefab) {
+      warnings.push(
+        `'${openPrefab}' is open in prefab mode: hierarchy paths mean its objects first, and new objects go into it. To edit the scene instead, use instanceIds or close it (unity_save_prefab with closeAfter).`
+      );
+    }
 
     // Catch the #1 footgun up front: an editor that will freeze (and hang every tool call) the
     // moment the user focuses another window. Warn now, not after a 30-minute stall.

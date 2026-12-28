@@ -18,7 +18,7 @@ const OpenPrefabShape = {
 export const unityOpenPrefab: ToolDef<typeof OpenPrefabShape, unknown> = {
   name: "unity_open_prefab",
   description:
-    "Opens a prefab asset in prefab (isolation) mode so the scene-edit tools operate on the prefab's own contents instead of a scene instance. Then edit with unity_set_serialized_field / unity_set_transform / unity_add_component / etc. and persist with unity_save_prefab. Not gated — opening is navigation.",
+    "Opens a prefab asset in prefab (isolation) mode so the scene-edit tools operate on the prefab's own contents instead of a scene instance. Then edit with unity_set_serialized_field / unity_set_transform / unity_add_component / etc. and persist with unity_save_prefab. While it is open, hierarchy paths start at the prefab's root (rootPath) and mean its objects first, and new objects go under that root.",
   requires: ["unity_bridge"],
   inputShape: OpenPrefabShape,
   async run(args, ctx) {
@@ -39,7 +39,7 @@ const SavePrefabShape = {
 export const unitySavePrefab: ToolDef<typeof SavePrefabShape, EditResult> = {
   name: "unity_save_prefab",
   description:
-    "Saves the currently open prefab stage back to its asset (the things your game is built from). Returns OBJECT_NOT_FOUND if no prefab is open — call unity_open_prefab first. Gated by safetyMode (confirm/autopilot + allowPrefabWrites).",
+    "Saves the currently open prefab stage back to its asset (the things your game is built from). Returns OBJECT_NOT_FOUND if no prefab is open — call unity_open_prefab first.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "prefab",
@@ -59,7 +59,7 @@ const ApplyInstanceShape = {
 export const unityApplyPrefabInstance: ToolDef<typeof ApplyInstanceShape, EditResult> = {
   name: "unity_apply_prefab_instance",
   description:
-    "Applies all overrides on a scene prefab-instance back up to its source prefab asset (PrefabUtility.ApplyPrefabInstance). Returns INVALID_ARGUMENT if the target isn't a prefab instance. Gated by safetyMode (confirm/autopilot + allowPrefabWrites).",
+    "Applies all overrides on a scene prefab-instance back up to its source prefab asset (PrefabUtility.ApplyPrefabInstance). Returns INVALID_ARGUMENT if the target isn't a prefab instance.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "prefab",

@@ -11,8 +11,8 @@ import {
   type BridgeResponse,
 } from "@uvibe/core";
 import { readBridgeDiscovery } from "@uvibe/bridge-client";
-import { loadConfig } from "@uvibe/safety";
-import { ensureEditorRunning, describeEditorEnvironment, defaultBridgeProbe, type EditorEnvironment, type EnsureEditorResult } from "@uvibe/unity-cli";
+import { ProjectWriteLockError, loadConfig } from "@uvibe/safety";
+import { describeEditorEnvironment, defaultBridgeProbe, type EditorEnvironment, type EnsureEditorResult } from "@uvibe/unity-cli";
 import {
   ensureEditorPackageCurrent,
   readEditorPackageStatus,
@@ -20,6 +20,7 @@ import {
   type InstallMode,
 } from "@uvibe/unity-package";
 import { ToolDef } from "../registry.js";
+import { ensureEditor } from "./_editorReady.js";
 import { ok } from "./_helpers.js";
 import { reportProgress } from "../interaction.js";
 
@@ -48,6 +49,7 @@ interface PackageInfo {
   version?: string;
   manifestRef?: string;
   matchesServer?: boolean;
+  newerThanServer?: true;
   /** How it is wired in — only an embedded copy can be refreshed in place. */
   installMode?: InstallMode;
   /** Set when repair:true refreshed a stale embedded copy. */
@@ -112,13 +114,18 @@ export const unityDiagnoseConnection: ToolDef<typeof InputShape, ConnectionDiagn
     if (args.repair === true && !rpc.ok && !ctx.configMockMode) {
       const config = await loadConfig(ctx.projectPath);
       let step = 0;
-      repair = await ensureEditorRunning(ctx.projectPath, {
-        installMissingEditor: config.autoInstallEditor,
-        ...(config.unityCliPath ? { cliPath: config.unityCliPath } : {}),
-        onProgress: (message) => reportProgress(ctx, ++step, undefined, `repair: ${message}`),
-      });
-      findings.push(`Repair attempt: ${repair.outcome} — ${repair.message}`);
-      if (repair.ready) {
+      try {
+        repair = await ensureEditor(ctx, {
+          installMissingEditor: config.autoInstallEditor,
+          ...(config.unityCliPath ? { cliPath: config.unityCliPath } : {}),
+          onProgress: (message) => reportProgress(ctx, ++step, undefined, `repair: ${message}`),
+        });
+        findings.push(`Repair attempt: ${repair.outcome} — ${repair.message}`);
+      } catch (error) {
+        if (!(error instanceof ProjectWriteLockError)) throw error;
+        findings.push(`Repair attempt: did not start the Unity Editor. ${error.message}`);
+      }
+      if (repair?.ready) {
         [health, rpc] = await Promise.all([
           ctx.bridge.health?.() ?? Promise.resolve(null),
           ctx.bridge.call(BRIDGE_METHODS.systemHealth),
@@ -206,7 +213,7 @@ export const unityDiagnoseConnection: ToolDef<typeof InputShape, ConnectionDiagn
         ...(repair ? { repair } : {}),
       },
       { source: ctx.bridge.source, durationMs: 0 },
-      unityPackage.matchesServer === false
+      unityPackage.matchesServer === false && !unityPackage.newerThanServer
         ? ["Update the embedded UnityVibeOS package so it matches this MCP server."]
         : []
     );
@@ -249,6 +256,9 @@ function actionFor(
   if (!unityPackage.detected) {
     return "Install the UnityVibeOS package into this Unity project.";
   }
+  if (unityPackage.newerThanServer) {
+    return "Update the app or repository that this MCP server runs from: it is older than the project's UnityVibeOS package.";
+  }
   if (unityPackage.matchesServer === false) {
     return "Reinstall the embedded UnityVibeOS package from this app/repository, then let Unity reload scripts.";
   }
@@ -278,6 +288,7 @@ function toPackageInfo(status: EditorPackageStatus): PackageInfo {
     ...(status.version !== undefined ? { version: status.version } : {}),
     ...(status.manifestRef !== undefined ? { manifestRef: status.manifestRef } : {}),
     ...(status.current !== undefined ? { matchesServer: status.current } : {}),
+    ...(status.installMode === "embedded" && status.current === false && !status.needsUpdate ? { newerThanServer: true } : {}),
     ...(status.installMode !== undefined ? { installMode: status.installMode } : {}),
   };
 }

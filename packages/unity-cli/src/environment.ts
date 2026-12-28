@@ -38,11 +38,11 @@ export function processScanSupported(): boolean {
 export async function findEditorProcesses(projectPath: string): Promise<number[]> {
   if (!processScanSupported()) return [];
   const normalized = path.resolve(projectPath).toLowerCase();
-  const listing = await new Promise<string>((resolve) => {
+  const listing = await new Promise<string>((resolve, reject) => {
     execFile("ps", ["-axo", "pid=,args="], { maxBuffer: 8 * 1024 * 1024 }, (error, stdout) =>
-      resolve(error ? "" : stdout)
+      error ? reject(error) : resolve(stdout)
     );
-  });
+  }).catch(() => "");
   const pids: number[] = [];
   for (const line of listing.split("\n")) {
     const lower = line.toLowerCase();

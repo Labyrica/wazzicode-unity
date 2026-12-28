@@ -1,5 +1,6 @@
 import { cached } from "./cache.js";
 import {
+  parseEnvelope,
   runUnityCli,
   runUnityCliRaw,
   launchUnityCli,
@@ -84,7 +85,9 @@ export async function cliIdentity(opts: RunOptions & { force?: boolean } = {}): 
     { key: `identity:${located.path}`, ttlMs: TTL.identity, force: opts.force },
     async () => {
       const res = await runUnityCliRaw(["--version"], { ...opts, timeoutMs: TIMEOUTS.version });
-      const version = res.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).pop();
+      const version =
+        parseEnvelope<{ version?: string }>(res.stdout)?.data?.version ??
+        res.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).pop();
       if (res.ok && version) {
         return { available: true, path: located.path, source: located.source, version };
       }
@@ -96,26 +99,54 @@ export async function cliIdentity(opts: RunOptions & { force?: boolean } = {}): 
   return value;
 }
 
+/**
+ * The betas return a list as a bare array, 1.0 as `{ items, total, nextPage, partial }`. This runs on
+ * what comes out of the cache, because other uvibe versions share that file and store the payload as is.
+ */
+function listResult<T>(result: UnityCliResult<unknown>, requiredKey: keyof T & string): UnityCliResult<T[]> {
+  if (!result.ok) return result;
+  const data = result.data as { items?: unknown } | null;
+  const items = Array.isArray(data) ? data : data?.items;
+  if (!Array.isArray(items)) {
+    return {
+      ok: false,
+      code: "CLI_MALFORMED_OUTPUT",
+      message: "The Unity CLI returned a list in a shape this version does not understand.",
+      durationMs: result.durationMs,
+      output: JSON.stringify(data).slice(0, 400),
+      binary: result.binary,
+    };
+  }
+  return { ...result, data: items.filter((item) => typeof item?.[requiredKey] === "string") as T[] };
+}
+
 export async function listInstalledEditors(
   opts: RunOptions & { force?: boolean } = {}
 ): Promise<UnityCliResult<InstalledEditor[]>> {
-  const { value } = await cached<UnityCliResult<InstalledEditor[]>>(
+  const { value } = await cached<UnityCliResult<unknown>>(
     { key: cacheKey("editors:installed", opts.cliPath), ttlMs: TTL.editors, force: opts.force },
-    () => runUnityCli<InstalledEditor[]>(["editors", "--installed"], { ...opts, timeoutMs: TIMEOUTS.editors }),
+    () => runUnityCli(["editors", "--installed"], { ...opts, timeoutMs: TIMEOUTS.editors }),
     (result) => result.ok
   );
-  return value;
+  return listResult<InstalledEditor>(value, "version");
 }
 
 export async function listHubProjects(
   opts: RunOptions & { force?: boolean } = {}
 ): Promise<UnityCliResult<HubProject[]>> {
-  const { value } = await cached<UnityCliResult<HubProject[]>>(
+  const run = (args: string[]) => runUnityCli(args, { ...opts, timeoutMs: TIMEOUTS.projects });
+  const { value } = await cached<UnityCliResult<unknown>>(
     { key: cacheKey("projects:list", opts.cliPath), ttlMs: TTL.projects, force: opts.force },
-    () => runUnityCli<HubProject[]>(["projects", "list", "--all"], { ...opts, timeoutMs: TIMEOUTS.projects }),
+    async () => {
+      const listed = await run(["projects", "--all"]);
+      if (listed.ok || listed.code !== "CLI_FAILED") return listed;
+      // The betas had a `list` subcommand, which 1.0 rejects as an unknown argument.
+      const beta = await run(["projects", "list", "--all"]);
+      return beta.ok ? beta : listed;
+    },
     (result) => result.ok
   );
-  return value;
+  return listResult<HubProject>(value, "path");
 }
 
 export async function licenseStatus(
@@ -278,7 +309,7 @@ export function cleanProject(projectPath: string, opts: CleanOptions = {}) {
   return runUnityCli<Record<string, unknown>>(args, { ...opts, timeoutMs: opts.timeoutMs ?? TIMEOUTS.clean });
 }
 
-/** Register a project folder with the Hub so it shows up in `unity projects list` (and the Hub UI). */
+/** Register a project folder with the Hub so it shows up in `unity projects` (and the Hub UI). */
 export function registerProject(projectPath: string, opts: RunOptions = {}) {
   return runUnityCli<Record<string, unknown>>(["projects", "add", projectPath], {
     ...opts,

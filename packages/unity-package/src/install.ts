@@ -30,15 +30,19 @@ export class UnityPackageInstallError extends Error {}
 /**
  * Locate the `unity/UnityVibeOS` source tree.
  *
- * Order matters: an explicit path wins (the desktop app ships its own bundled copy outside the
- * monorepo), then the env override, then a walk up from this module — which works from `dist/`
- * in a checkout and from the bundled `uvibe.cjs` alike.
+ * Order matters: an explicit path wins, then the env override, then the copy that the desktop app
+ * ships beside `uvibe.cjs`, then a walk up from this module, which finds the source in a checkout.
  */
-export function resolvePackageSource(explicit?: string | null): string | null {
+export function resolvePackageSource(
+  explicit?: string | null,
+  moduleDir = path.dirname(fileURLToPath(import.meta.url))
+): string | null {
   if (explicit && existsSync(path.join(explicit, "package.json"))) return explicit;
   const fromEnv = process.env.UVIBE_UNITY_PACKAGE_SOURCE;
   if (fromEnv && existsSync(path.join(fromEnv, "package.json"))) return fromEnv;
-  let dir = path.dirname(fileURLToPath(import.meta.url));
+  const bundled = path.join(moduleDir, "UnityVibeOS");
+  if (existsSync(path.join(bundled, "package.json"))) return bundled;
+  let dir = moduleDir;
   for (let i = 0; i < 10; i++) {
     const candidate = path.join(dir, "unity", "UnityVibeOS");
     if (existsSync(path.join(candidate, "package.json"))) return candidate;
@@ -96,12 +100,12 @@ export async function installUnityPackage(
   // (e.g. a prior absolute `file:` install) that would fail to resolve on a teammate's machine.
   const dest = path.join(projectPackages, PACKAGE_NAME);
   const removed = await removeManifestEntry(manifestPath, PACKAGE_NAME);
-  if (await pathExists(dest)) await fs.rm(dest, { recursive: true, force: true });
 
   if (mode === "symlink") {
+    if (await pathExists(dest)) await fs.rm(dest, { recursive: true, force: true });
     await fs.symlink(source, dest, "dir");
   } else {
-    await copyDir(source, dest);
+    await swapInCopy(source, dest, path.join(projectPath, ".unity-vibe", "cache"));
   }
   return {
     source,
@@ -117,7 +121,7 @@ export interface EnsureCurrentResult {
   /** The version that was replaced, when we updated. */
   previousVersion?: string;
   /** Why nothing happened, when `updated` is false. */
-  skipped?: "current" | "not-installed" | "not-embedded" | "no-source" | "disabled" | "failed";
+  skipped?: "current" | "newer" | "not-installed" | "not-embedded" | "no-source" | "disabled" | "failed";
   error?: string;
 }
 
@@ -138,7 +142,7 @@ export async function ensureEditorPackageCurrent(
     return {
       status,
       updated: false,
-      skipped: status.current === false ? "not-embedded" : "current",
+      skipped: status.current !== false ? "current" : status.installMode === "embedded" ? "newer" : "not-embedded",
     };
   }
   if (!resolvePackageSource(opts.source)) {
@@ -192,6 +196,35 @@ async function dirExists(p: string): Promise<boolean> {
     return (await fs.stat(p)).isDirectory();
   } catch {
     return false;
+  }
+}
+
+/**
+ * Copy `source` aside, then move it into place in one step. Several servers can start on the same
+ * outdated project at once, and any of them can be killed half-way. Neither may leave a package with
+ * files missing: it would already carry the new version, so nothing would ever repair it.
+ */
+async function swapInCopy(source: string, dest: string, workDir: string): Promise<void> {
+  await fs.mkdir(workDir, { recursive: true });
+  const staging = await fs.mkdtemp(path.join(workDir, "package-"));
+  try {
+    const next = path.join(staging, "new");
+    await copyDir(source, next);
+    for (let attempt = 1; ; attempt++) {
+      const previous = path.join(staging, `old-${attempt}`);
+      try {
+        if (await pathExists(dest)) await fs.rename(dest, previous);
+        await fs.rename(next, dest);
+        return;
+      } catch (error) {
+        // Another start swapped at the same moment, or Windows has a file in there open.
+        if (!(await pathExists(dest))) await fs.rename(previous, dest).catch(() => undefined);
+        if (attempt === 5) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }
+  } finally {
+    await fs.rm(staging, { recursive: true, force: true }).catch(() => undefined);
   }
 }
 

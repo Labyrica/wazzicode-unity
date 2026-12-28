@@ -1,16 +1,11 @@
 import { z } from "zod";
 import {
-  brainQueryDefaultLimit,
+  MAX_QUERY_LIMIT,
   ensureBrainCurrent,
-  queryBrain,
-  readKnowledgeBase,
+  queryKnowledgeBase,
   type KnowledgeEntityKind,
 } from "@uvibe/project-brain";
-import {
-  KNOWLEDGE_RELATION_QUERY_MAX_BYTES,
-  projectBrainQuery,
-  projectKnowledgeManifest,
-} from "../knowledgeProjection.js";
+import { projectBrainQuery, projectCoverage } from "../knowledgeProjection.js";
 import { ToolDef } from "../registry.js";
 import { err, ok, timed } from "./_helpers.js";
 
@@ -39,15 +34,12 @@ const InputShape = {
     .number()
     .int()
     .min(1)
-    .max(20)
+    .max(MAX_QUERY_LIMIT)
     .optional()
-    .describe("Maximum primary matches (default 4; relation-set queries default 20; maximum 20)."),
+    .describe("Maximum matches (default 4, or all up to 50 when the reference graph answers)."),
 };
 
-interface ProjectBrainQueryOutput {
-  result: ReturnType<typeof projectBrainQuery>;
-  manifest: ReturnType<typeof projectKnowledgeManifest>;
-}
+type ProjectBrainQueryOutput = ReturnType<typeof projectBrainQuery> & Partial<ReturnType<typeof projectCoverage>>;
 
 export const unityQueryProjectBrain: ToolDef<
   typeof InputShape,
@@ -55,32 +47,17 @@ export const unityQueryProjectBrain: ToolDef<
 > = {
   name: "unity_query_project_brain",
   description:
-    "Queries the maintained per-project knowledge map for one focused architecture, ownership, script, type, scene, prefab, package, or dependency question. Reconciles freshness first, then returns a compact bounded result with the most relevant member evidence, graph neighbor, and exact source provenance. Ask separate questions for unrelated concerns. Does not require Unity to be running.",
+    "Answers one focused architecture, ownership, script, type, scene, prefab, package, or dependency question from the maintained project map, with file and line. 'what uses X', 'X dependencies', 'types derived from X' and 'scripts in the X folder' are answered completely from the reference graph (matchedBy: relations); anything else returns the closest matches (matchedBy: text). Ask separate questions for unrelated concerns. Does not require Unity to be running.",
   requires: ["filesystem", "project_brain"],
   inputShape: InputShape,
   async run(args, ctx) {
     try {
       const { result, durationMs } = await timed(async () => {
-        const queryLimit = args.limit ?? brainQueryDefaultLimit(args.query);
-        await ensureBrainCurrent(ctx.projectPath);
-        const [queryResult, knowledge] = await Promise.all([
-          queryBrain(ctx.projectPath, {
-            query: args.query,
-            kinds: args.kinds,
-            limit: queryLimit,
-          }),
-          readKnowledgeBase(ctx.projectPath),
-        ]);
-        if (!knowledge) throw new Error("project map was not available after refresh");
+        const { knowledgeBase: knowledge } = await ensureBrainCurrent(ctx.projectPath);
+        const { coverage } = knowledge.manifest;
         return {
-          result: projectBrainQuery(queryResult, {
-            knowledge,
-            queryLimit,
-            ...(brainQueryDefaultLimit(args.query) === 20
-              ? { maxBytes: KNOWLEDGE_RELATION_QUERY_MAX_BYTES }
-              : {}),
-          }),
-          manifest: projectKnowledgeManifest(knowledge.manifest),
+          ...projectBrainQuery(queryKnowledgeBase(knowledge, args)),
+          ...(coverage.complete ? {} : projectCoverage(coverage)),
         };
       });
       return ok(result, {

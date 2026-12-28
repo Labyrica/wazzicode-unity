@@ -131,7 +131,11 @@ async function updateOne(project: string, opts: { dryRun: boolean }): Promise<Pr
   } else if (!status.needsUpdate) {
     // A symlink or `file:` manifest install resolves to the source tree — nothing to copy.
     result.package.action = status.current === false ? "skipped" : "current";
-    if (status.current === false) result.package.detail = `${status.installMode} install tracks the source tree`;
+    if (status.current === false) {
+      result.package.detail = status.installMode === "embedded"
+        ? `newer than this build (${PRODUCT_VERSION})`
+        : `${status.installMode} install tracks the source tree`;
+    }
   } else if (opts.dryRun) {
     result.package.action = "updated";
     result.package.to = PRODUCT_VERSION;
@@ -177,17 +181,8 @@ async function updateOne(project: string, opts: { dryRun: boolean }): Promise<Pr
   // project ends up telling the agent to ask the user to open Unity long after it learned to do
   // it itself. Rewriting touches only the text between the markers.
   try {
-    if (opts.dryRun) {
-      const current = await fs.readFile(path.join(project, "CLAUDE.md"), "utf8").catch(() => null);
-      result.instructions.action = current === null ? "created" : "current";
-      if (current !== null && !current.includes("unity_launch_editor")) {
-        result.instructions.action = "updated";
-      }
-    } else {
-      const refreshed = await refreshAgentInstructions(project);
-      result.instructions.action =
-        refreshed.claudeMd !== "current" ? refreshed.claudeMd : refreshed.agentsMd;
-    }
+    const refreshed = await refreshAgentInstructions(project, { dryRun: opts.dryRun });
+    result.instructions.action = refreshed.claudeMd !== "current" ? refreshed.claudeMd : refreshed.agentsMd;
   } catch (error) {
     result.instructions.action = "failed";
     result.instructions.detail = error instanceof Error ? error.message : String(error);

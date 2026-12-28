@@ -1,5 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { gateTool, writeTargetOf, UVibeConfigSchema } from "@uvibe/safety";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { gateTool, loadConfig, writeTargetOf, UVibeConfigSchema } from "@uvibe/safety";
 
 const cfg = (over: Record<string, unknown> = {}) => UVibeConfigSchema.parse(over);
 
@@ -103,5 +106,29 @@ describe("safety/policy", () => {
     expect(writeTargetOf("unity_script_edit")).toBe("script");
     expect(gateTool(cfg({ safetyMode: "autopilot", allowScriptWrites: false }), "unity_create_script").allowed).toBe(false);
     expect(gateTool(cfg({ safetyMode: "autopilot", allowScriptWrites: true }), "unity_apply_text_edits").allowed).toBe(true);
+  });
+});
+
+describe("safety/config", () => {
+  it("keeps a project locked when its config cannot be read, and open when there is none", async () => {
+    const project = await fs.mkdtemp(path.join(os.tmpdir(), "uvibe-config-"));
+    try {
+      expect(gateTool(await loadConfig(project), "unity_execute_code").allowed).toBe(true);
+      await fs.mkdir(path.join(project, ".unity-vibe"));
+      const broken = [
+        '{ "safetyMode": "read_only", }',
+        '{ "safetyMode": "read_only", "bridgePort": "38578" }',
+        '{ "safetyMode": "locked" }',
+        "",
+      ];
+      for (const text of broken) {
+        await fs.writeFile(path.join(project, ".unity-vibe", "config.json"), text);
+        const decision = gateTool(await loadConfig(project), "unity_execute_code");
+        expect(decision, text).toMatchObject({ allowed: false, errorCode: "SAFETY_MODE_BLOCKED" });
+        expect(decision.reason).toContain("config.json cannot be read");
+      }
+    } finally {
+      await fs.rm(project, { recursive: true, force: true });
+    }
   });
 });

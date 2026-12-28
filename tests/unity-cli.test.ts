@@ -3,11 +3,15 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  buildPlayer,
+  cached,
+  cliIdentity,
   clearUnityCliCache,
   editorHoldsProject,
   describeEditorEnvironment,
   ensureEditorRunning,
   isUnityProject,
+  listHubProjects,
   listInstalledEditors,
   locateUnityCli,
   parseEnvelope,
@@ -20,6 +24,7 @@ import {
 import { allTools, buildContext } from "@uvibe/mcp-server";
 import { gateTool, DEFAULT_CONFIG } from "@uvibe/safety";
 import { runEnv } from "@uvibe/cli";
+import { ensureEditor } from "../packages/mcp-server/src/tools/_editorReady.js";
 
 /**
  * The Unity CLI is optional and beta, so everything here runs against a *fake* `unity` binary:
@@ -38,11 +43,27 @@ const fs = require("node:fs");
 const args = process.argv.slice(2);
 const log = process.env.FAKE_UNITY_LOG;
 if (log) fs.appendFileSync(log, JSON.stringify(args) + "\\n");
+// CLI 1.0 pretty-prints the envelope, wraps every list in a page and answers --version in JSON when
+// UNITY_FORMAT asks for it. The betas did none of that, and both are installed on real machines.
+const stable = process.env.FAKE_UNITY_STABLE === "1";
 const envelope = (data, extra = {}) =>
-  JSON.stringify({ success: true, command: args[0], data, errors: [], warnings: [], ...extra });
+  JSON.stringify(
+    { success: true, command: args[0], data, errors: [], warnings: [], ...extra },
+    null,
+    stable ? 2 : 0
+  );
+const list = (items) => (stable ? { items, total: items.length, nextPage: null, partial: false } : items);
+const usageError = (message) => {
+  process.stdout.write(envelope(null, { success: false, errors: [{ code: "INVALID_COMMAND_ARGS", message }] }));
+  process.exit(2);
+};
 
 if (args.includes("--version")) {
-  process.stdout.write("9.9.9-fake\\n");
+  process.stdout.write(
+    stable && process.env.UNITY_FORMAT === "json"
+      ? envelope({ version: "1.0.0", channel: "stable" }, { command: "version" }) + "\\n"
+      : "9.9.9-fake\\n"
+  );
   process.exit(0);
 }
 if (process.env.FAKE_UNITY_HANG === "1") {
@@ -51,10 +72,18 @@ if (process.env.FAKE_UNITY_HANG === "1") {
 }
 switch (args[0]) {
   case "editors":
-    process.stdout.write(envelope(JSON.parse(process.env.FAKE_UNITY_EDITORS || "[]")));
+    process.stdout.write(envelope(list(JSON.parse(process.env.FAKE_UNITY_EDITORS || "[]"))));
     break;
   case "projects":
-    process.stdout.write(envelope([{ title: "Fake", path: "/tmp/fake", version: "6000.0.1f1" }]));
+    if ((args[1] === "list") === stable) usageError("unexpected argument");
+    process.stdout.write(envelope(list([{ title: "Fake", path: "/tmp/fake", version: "6000.0.1f1" }])));
+    break;
+  case "build":
+    process.stdout.write('{"type":"progress","command":"build","message":"Resolving project..."}\\n');
+    process.stdout.write(
+      envelope(null, { success: false, errors: [{ code: "NOT_A_PROJECT", message: "Not a Unity project" }] }) + "\\n"
+    );
+    process.exit(6);
     break;
   case "open":
     // A real \`unity open\` hands off to the Editor and exits.
@@ -101,6 +130,7 @@ beforeEach(async () => {
   process.env.FAKE_UNITY_LOG = logFile;
   process.env.FAKE_UNITY_EDITORS = "[]";
   delete process.env.FAKE_UNITY_HANG;
+  delete process.env.FAKE_UNITY_STABLE;
   await fs.rm(logFile, { force: true });
 });
 
@@ -178,6 +208,49 @@ describe("unity-cli/exec", () => {
   });
 });
 
+describe.each([
+  { shape: "beta", stable: undefined, version: "9.9.9-fake" },
+  { shape: "1.0", stable: "1", version: "1.0.0" },
+])("unity-cli/$shape payloads", ({ stable, version }) => {
+  beforeEach(() => {
+    if (stable) process.env.FAKE_UNITY_STABLE = stable;
+  });
+
+  it("reads the version, the installed editors and the Hub projects", async () => {
+    process.env.FAKE_UNITY_EDITORS = JSON.stringify([{ version: "6000.0.30f1" }, { alias: "no version" }]);
+    expect((await cliIdentity({ cliPath: fakeCli, force: true })).version).toBe(version);
+    const editors = await listInstalledEditors({ cliPath: fakeCli, force: true });
+    expect(editors.ok && editors.data).toEqual([{ version: "6000.0.30f1" }]);
+    const projects = await listHubProjects({ cliPath: fakeCli, force: true });
+    expect(projects.ok && projects.data.map((project) => project.path)).toEqual(["/tmp/fake"]);
+  });
+
+  it("matches the project's editor instead of crashing on the payload", async () => {
+    process.env.FAKE_UNITY_EDITORS = JSON.stringify([{ version: "6000.0.30f1" }]);
+    const env = await describeEditorEnvironment(projectDir, {
+      cliPath: fakeCli,
+      force: true,
+      probeBridge: async () => false,
+      listEditorProcesses: async () => [],
+    });
+    expect(env.match.installed).toBe(true);
+    expect(env.editorsError).toBeUndefined();
+  });
+
+  it("reports the build error that follows the progress lines", async () => {
+    const lines: string[] = [];
+    const res = await buildPlayer({
+      projectPath: projectDir,
+      target: "WebGL",
+      cliPath: fakeCli,
+      onLine: (line) => lines.push(line),
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.message).toBe("NOT_A_PROJECT: Not a Unity project");
+    expect(lines).toEqual(["Resolving project..."]);
+  });
+});
+
 describe("unity-cli/environment", () => {
   it("reads the project's pinned editor version and changeset", async () => {
     expect(await isUnityProject(projectDir)).toBe(true);
@@ -207,6 +280,24 @@ describe("unity-cli/environment", () => {
     expect(env.cli.available).toBe(true);
     expect(env.match.installed).toBe(false);
     expect(env.suggestions.join(" ")).toContain("6000.0.30f1");
+  });
+
+  it("normalizes a list another uvibe version cached exactly as the CLI returned it", async () => {
+    process.env.FAKE_UNITY_STABLE = "1";
+    process.env.FAKE_UNITY_EDITORS = JSON.stringify([{ version: "6000.0.30f1" }]);
+    const raw = await runUnityCli(["editors", "--installed"], { cliPath: fakeCli });
+    const key = `editors:installed:${fakeCli}`;
+    await cached({ key, ttlMs: 60_000, force: true }, async () => raw);
+    const editors = await listInstalledEditors({ cliPath: fakeCli });
+    expect(editors.ok && editors.data).toEqual([{ version: "6000.0.30f1" }]);
+    expect((await calls()).filter((c) => c[0] === "editors")).toHaveLength(1);
+  });
+
+  it("reports a list payload it does not recognise instead of throwing", async () => {
+    process.env.FAKE_UNITY_EDITORS = JSON.stringify({ surprise: true });
+    const editors = await listInstalledEditors({ cliPath: fakeCli, force: true });
+    expect(editors.ok).toBe(false);
+    if (!editors.ok) expect(editors.code).toBe("CLI_MALFORMED_OUTPUT");
   });
 
   it("caches per binary so a second lookup does not re-spawn the CLI", async () => {
@@ -289,6 +380,20 @@ describe("unity-cli/ensureEditorRunning", () => {
     expect(open).toContain(projectDir);
     // The pinned version is passed explicitly so Unity can't silently upgrade the project.
     expect(open).toContain("6000.0.30f1");
+  });
+
+  it("starts one Editor when several agents find none running at the same moment", async () => {
+    process.env.FAKE_UNITY_EDITORS = JSON.stringify([{ version: "6000.0.30f1", path: "/e", architecture: "arm64" }]);
+    const opened = async () => (await calls()).filter((argv) => argv[0] === "open").length;
+    const launch = () => ensureEditor(buildContext({ projectPath: projectDir }), {
+      cliPath: fakeCli,
+      timeoutMs: 15_000,
+      pollMs: 20,
+      probeBridge: async () => (await opened()) > 0,
+    });
+    const results = await Promise.all([launch(), launch(), launch()]);
+    expect(results.every((result) => result.ready)).toBe(true);
+    expect(await opened()).toBe(1);
   });
 
   it("gives up with launch_timeout instead of waiting forever", async () => {
@@ -400,7 +505,7 @@ describe("mcp/machine tools", () => {
     await fs.mkdir(path.join(projectDir, "Library", "UnityVibeOS"), { recursive: true });
     await fs.writeFile(
       path.join(projectDir, "Library", "UnityVibeOS", "bridge.json"),
-      JSON.stringify({ port: 38578, host: "127.0.0.1", projectPath: projectDir, pid: process.pid }),
+      JSON.stringify({ port: 1, host: "127.0.0.1", projectPath: projectDir, pid: process.pid }),
       "utf8"
     );
     try {

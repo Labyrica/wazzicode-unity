@@ -10,7 +10,6 @@ import {
   knowledgeDirectory,
   markBrainDirty,
   type BrainQueryResult,
-  type KnowledgeBase,
   type KnowledgeEntity,
   type KnowledgeManifest,
 } from "@uvibe/project-brain";
@@ -23,6 +22,16 @@ import {
 } from "../packages/mcp-server/src/knowledgeProjection.js";
 import type { AnyToolDef } from "../packages/mcp-server/src/registry.js";
 import { readProjectBrainResource } from "../packages/mcp-server/src/resources.js";
+
+interface MapAnswer {
+  matchedBy: string;
+  omitted?: number;
+  coverage?: string;
+  matches: Array<{
+    entity: { name: string; path?: string };
+    facts?: Array<{ key: string; value: unknown; line?: number }>;
+  }>;
+}
 
 describe("mcp-server/project-map invalidation", () => {
   it("answers through the public MCP query tool with coverage and evidence", async () => {
@@ -70,64 +79,22 @@ describe("mcp-server/project-map invalidation", () => {
       );
       expect(tool).toBeDefined();
 
-      const response = await tool!.run(
-        { query: "what handles audio?", limit: 5 } as never,
-        context
-      );
-      expect(response.ok).toBe(true);
-      if (response.ok) {
-        const data = response.data as {
-          result: {
-            matchCount: { total: number; returned: number; truncated: boolean };
-            matches: Array<{
-              entity: {
-                name: string;
-                facts: Array<{ provenance: { path: string } }>;
-                factCount: { total: number; returned: number; truncated: boolean };
-              };
-            }>;
-          };
-          manifest: { coverage: { complete: boolean } };
-        };
-        expect(data.manifest.coverage.complete).toBe(true);
-        const audio = data.result.matches.find(
-          (match) => match.entity.name === "AudioManager"
-        );
-        expect(audio).toBeDefined();
-        expect(data.result.matchCount.returned).toBe(data.result.matches.length);
-        expect(
-          audio?.entity.facts.some((fact) => fact.provenance.path.endsWith("AudioManager.cs"))
-        ).toBe(true);
-        expect(audio?.entity.factCount.returned).toBe(audio?.entity.facts.length);
-      }
+      const ask = async (args: Record<string, unknown>): Promise<MapAnswer> => {
+        const response = await tool!.run(args as never, context);
+        if (!response.ok) throw new Error(response.error.message);
+        return response.data as MapAnswer;
+      };
 
-      const methodResponse = await tool!.run(
-        { query: "Update", kinds: ["type"], limit: 5 } as never,
-        context
-      );
-      expect(methodResponse.ok).toBe(true);
-      if (methodResponse.ok) {
-        const matches = (methodResponse.data as {
-          result: {
-            matches: Array<{
-              entity: {
-                name: string;
-                facts: Array<{
-                  key: string;
-                  value: unknown;
-                  provenance: { path: string; line?: number };
-                }>;
-              };
-            }>;
-          };
-        }).result.matches;
-        const player = matches.find((match) => match.entity.name === "PlayerController");
-        const update = player?.entity.facts.find(
-          (fact) => fact.key === "memberSignature" && String(fact.value).includes("Update")
-        );
-        expect(update?.provenance.path).toBe("Assets/Scripts/PlayerController.cs");
-        expect(update?.provenance.line).toBe(9);
-      }
+      const audio = (await ask({ query: "what handles audio?", limit: 5 })).matches
+        .find((match) => match.entity.name === "AudioManager");
+      expect(audio?.entity.path).toMatch(/AudioManager\.cs$/);
+      expect(audio?.facts?.length).toBeGreaterThan(0);
+
+      const player = (await ask({ query: "Update", kinds: ["type"], limit: 5 })).matches
+        .find((match) => match.entity.name === "PlayerController");
+      expect(player?.entity.path).toBe("Assets/Scripts/PlayerController.cs");
+      expect(player?.facts?.find((fact) => fact.key === "memberSignature" && String(fact.value).includes("Update"))?.line)
+        .toBe(9);
 
       for (const expected of [
         {
@@ -149,69 +116,25 @@ describe("mcp-server/project-map invalidation", () => {
           line: 3,
         },
       ]) {
-        const behavioralResponse = await tool!.run({ query: expected.query } as never, context);
-        expect(behavioralResponse.ok).toBe(true);
-        if (!behavioralResponse.ok) continue;
-        const matches = (behavioralResponse.data as {
-          result: {
-            output: { bytes: number; maxBytes: number };
-            matches: Array<{
-              entity: {
-                name: string;
-                facts: Array<{ value: unknown; provenance: { line?: number } }>;
-              };
-            }>;
-          };
-        }).result;
-        expect(matches.output.maxBytes).toBe(KNOWLEDGE_QUERY_MAX_BYTES);
-        expect(matches.output.bytes).toBeLessThanOrEqual(KNOWLEDGE_QUERY_MAX_BYTES);
-        const entity = matches.matches.find((match) => match.entity.name === expected.entity);
-        expect(entity).toBeDefined();
-        expect(entity?.entity.facts).toEqual(expect.arrayContaining([
-          expect.objectContaining({
-            value: expect.stringContaining(expected.member),
-            provenance: expect.objectContaining({ line: expected.line }),
-          }),
+        const answer = await ask({ query: expected.query });
+        expect(answer.matchedBy).toBe("text");
+        expect(answer.coverage).toBeUndefined();
+        const match = answer.matches.find((candidate) => candidate.entity.name === expected.entity);
+        expect(match?.facts).toEqual(expect.arrayContaining([
+          expect.objectContaining({ value: expect.stringContaining(expected.member), line: expected.line }),
         ]));
       }
 
-      const relationResponse = await tool!.run(
-        { query: "types derived from ScriptableObject", kinds: ["type"] } as never,
-        context
-      );
-      expect(relationResponse.ok).toBe(true);
-      if (relationResponse.ok) {
-        const result = (relationResponse.data as {
-          result: {
-            queryLimit: { value: number; reached: boolean };
-            matches: Array<{ entity: { name: string } }>;
-          };
-        }).result;
-        expect(result.queryLimit.value).toBe(20);
-        expect(result.matches.some((match) => match.entity.name === "WeaponData")).toBe(true);
-      }
+      const derived = await ask({ query: "types derived from ScriptableObject", kinds: ["type"] });
+      expect(derived.matchedBy).toBe("relations");
+      expect(derived.matches.some((match) => match.entity.name === "WeaponData")).toBe(true);
 
-      const dependencyResponse = await tool!.run(
-        { query: "Central dependencies", kinds: ["type"] } as never,
-        context,
+      const dependencies = await ask({ query: "Central dependencies", kinds: ["type"] });
+      expect(dependencies.matchedBy).toBe("relations");
+      expect(dependencies.omitted).toBeUndefined();
+      expect(dependencies.matches.map((match) => match.entity.name)).toEqual(
+        expect.arrayContaining(Array.from({ length: 12 }, (_, index) => `Dependency${index}`)),
       );
-      expect(dependencyResponse.ok).toBe(true);
-      if (dependencyResponse.ok) {
-        const result = (dependencyResponse.data as {
-          result: {
-            queryLimit: { value: number };
-            output: { bytes: number; maxBytes: number; truncated: boolean };
-            matches: Array<{ entity: { name: string } }>;
-          };
-        }).result;
-        expect(result.queryLimit.value).toBe(20);
-        expect(result.output.maxBytes).toBe(KNOWLEDGE_RELATION_QUERY_MAX_BYTES);
-        expect(result.output.bytes).toBeLessThanOrEqual(KNOWLEDGE_RELATION_QUERY_MAX_BYTES);
-        expect(result.output.truncated).toBe(false);
-        expect(result.matches.map((match) => match.entity.name)).toEqual(
-          expect.arrayContaining(Array.from({ length: 12 }, (_, index) => `Dependency${index}`)),
-        );
-      }
 
       const orient = allTools.find((candidate) => candidate.name === "unity_orient");
       expect(orient).toBeDefined();
@@ -221,13 +144,9 @@ describe("mcp-server/project-map invalidation", () => {
       );
       expect(oriented.ok).toBe(true);
       if (oriented.ok) {
-        const brain = (oriented.data as {
-          brain: { relevant?: { matchCount: { returned: number }; matches: unknown[] } };
-        }).brain;
-        expect(brain.relevant?.matchCount.returned).toBe(brain.relevant?.matches.length);
-        expect(Buffer.byteLength(JSON.stringify(brain.relevant), "utf8")).toBeLessThanOrEqual(
-          KNOWLEDGE_QUERY_MAX_BYTES
-        );
+        const { brain } = oriented.data as { brain: { coverage: string; relevant?: MapAnswer } };
+        expect(brain.coverage).toBe("complete");
+        expect(brain.relevant?.matches.some((match) => match.entity.name === "AudioManager")).toBe(true);
       }
     } finally {
       await fs.rm(projectPath, { recursive: true, force: true });
@@ -282,32 +201,27 @@ describe("mcp-server/project-map invalidation", () => {
 
   it("bounds projected matches, facts, neighbors, evidence, and serialized output", () => {
     const raw = syntheticLargeQuery();
-    const knowledge = {
-      relations: raw.matches.flatMap((match) =>
-        match.neighbors.map((neighbor) => neighbor.relation)
-      ),
-    } as KnowledgeBase;
+    const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
+    const wrapper = 100;
 
-    const projected = projectBrainQuery(raw, { knowledge, queryLimit: 20 });
-    const bytes = Buffer.byteLength(JSON.stringify(projected), "utf8");
-    expect(bytes).toBeLessThanOrEqual(KNOWLEDGE_QUERY_MAX_BYTES);
-    expect(projected.output.bytes).toBe(bytes);
-    expect(projected.matchCount.total).toBe(20);
-    expect(projected.matchCount.returned).toBe(projected.matches.length);
-    expect(projected.matchCount.truncated).toBe(true);
-    expect(projected.output.truncated).toBe(true);
-    expect(projected.queryLimit).toEqual({ value: 20, reached: true });
+    const fromText = projectBrainQuery(raw);
+    expect(fromText.matches.length).toBeGreaterThan(1);
+    expect(fromText.matches.length).toBeLessThan(20);
+    expect(size(fromText)).toBeLessThanOrEqual(KNOWLEDGE_QUERY_MAX_BYTES + wrapper);
 
-    const first = projected.matches[0];
-    expect(first.entity.factCount).toEqual({ total: 20, returned: 3, truncated: true });
-    expect(first.neighborCount).toEqual({ total: 8, returned: 1, truncated: true });
-    expect(first.entity.facts[0].provenance).toMatchObject({
-      source: "csharp-text",
-      line: 1,
-      evidenceTruncated: true,
-    });
-    expect(first.entity.facts[0].provenance.path).toContain("HugeScript0.cs");
-    expect(first.entity.facts[0].provenance.evidence?.length).toBeLessThanOrEqual(240);
+    const fromGraph = projectBrainQuery({ ...raw, matchedBy: "relations", total: 80 });
+    expect(fromGraph.matches.length).toBeGreaterThan(fromText.matches.length);
+    expect(size(fromGraph)).toBeLessThanOrEqual(KNOWLEDGE_RELATION_QUERY_MAX_BYTES + wrapper);
+    expect(fromGraph.omitted).toBe(80 - fromGraph.matches.length);
+
+    const first = fromText.matches[0];
+    expect(first.entity.path).toContain("HugeScript0.cs");
+    expect(first.facts).toHaveLength(3);
+    expect(first.factCount).toBe(20);
+    expect(first.neighbors).toHaveLength(3);
+    expect(first.neighborCount).toBe(8);
+    expect(first.facts?.[0]).toMatchObject({ line: 1, evidence: expect.stringMatching(/^line 0: .*…$/) });
+    expect(first.facts?.[0]?.evidence?.length).toBeLessThanOrEqual(240);
   });
 
   it("refreshes a dirty project-brain resource before serving its index", async () => {
@@ -396,11 +310,14 @@ function syntheticLargeQuery(): BrainQueryResult {
   return {
     query: "which systems own project knowledge?",
     generatedAt: 1,
+    matchedBy: "text",
+    total: 20,
     matches: Array.from({ length: 20 }, (_, matchIndex) => {
       const entity = syntheticEntity(`type:huge-${matchIndex}`, matchIndex, huge);
       return {
         entity,
         score: 100 - matchIndex,
+        neighborCount: 8,
         neighbors: Array.from({ length: 8 }, (_, neighborIndex) => {
           const neighbor = syntheticEntity(
             `type:neighbor-${matchIndex}-${neighborIndex}`,
@@ -421,6 +338,7 @@ function syntheticLargeQuery(): BrainQueryResult {
               },
               observedAt: 1,
             },
+            direction: "outgoing" as const,
             entity: neighbor,
           };
         }),
@@ -443,7 +361,7 @@ function syntheticEntity(id: string, index: number, huge: string): KnowledgeEnti
         source: "csharp-text",
         path: `Assets/${huge}/HugeScript${index}.cs`,
         line: factIndex + 1,
-        evidence: huge,
+        evidence: `line ${factIndex}: ${huge}`,
         heuristic: factIndex % 2 === 0,
       },
       observedAt: 1,

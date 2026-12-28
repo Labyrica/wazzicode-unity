@@ -1,4 +1,5 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessByStdio } from "node:child_process";
+import type { Readable } from "node:stream";
 import { locateUnityCli, type CliLocation } from "./locate.js";
 
 /**
@@ -52,7 +53,7 @@ export interface RunOptions {
   onLine?: (line: string, stream: "stdout" | "stderr") => void;
 }
 
-/** Raw shape of the CLI's `--json` envelope (v1.0.0-beta.5). */
+/** Raw shape of the CLI's `--json` envelope (v1.0.0-beta.5 to v1.0.0). */
 interface CliEnvelope<T> {
   success?: boolean;
   command?: string;
@@ -173,8 +174,8 @@ export async function runUnityCli<T = unknown>(
 
 /**
  * Run the CLI with no global flags and return its plain stdout. Only `--version` needs this:
- * it prints a bare version string rather than the JSON envelope, and it is the cheapest possible
- * liveness probe (~10ms) — unlike `unity doctor`, which verifies the account over the network.
+ * the betas answer with a bare version string, 1.0 with the JSON envelope, and it is the cheapest
+ * possible liveness probe (~10ms) — unlike `unity doctor`, which verifies the account over the network.
  */
 export async function runUnityCliRaw(
   args: string[],
@@ -309,29 +310,44 @@ function spawnCollect(binary: string, args: string[], opts: RunOptions): Promise
     let stderr = "";
     let timedOut = false;
     let done = false;
-    const child = spawn(binary, args, {
-      cwd: opts.cwd,
-      env: { ...process.env, ...FORCED_ENV },
-      // Closed stdin: an interactive prompt that slipped past --non-interactive gets EOF, not a hang.
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    let child: ChildProcessByStdio<null, Readable, Readable>;
+    try {
+      child = spawn(binary, args, {
+        cwd: opts.cwd,
+        env: { ...process.env, ...FORCED_ENV },
+        // Closed stdin: an interactive prompt that slipped past --non-interactive gets EOF, not a hang.
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      // ENOENT and EACCES arrive as an "error" event, but EPERM (a sandbox) is thrown.
+      resolve({
+        stdout,
+        stderr,
+        exitCode: null,
+        timedOut,
+        spawnError: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
 
     const lineBuffers = { stdout: "", stderr: "" };
+    const envelopeStarted = { stdout: false, stderr: false };
     const feed = (stream: "stdout" | "stderr", chunk: string) => {
       if (!opts.onLine) return;
       lineBuffers[stream] += chunk;
       const parts = lineBuffers[stream].split(/\r?\n/);
       lineBuffers[stream] = parts.pop() ?? "";
-      for (const line of parts) if (line.trim()) opts.onLine(line, stream);
+      for (const line of parts) {
+        if (line === "{" || tryParse(line)) envelopeStarted[stream] = true;
+        if (!envelopeStarted[stream] && line.trim()) opts.onLine(progressText(line), stream);
+      }
     };
 
-    child.stdout?.on("data", (chunk: Buffer) => {
-      const text = chunk.toString();
+    child.stdout.setEncoding("utf8").on("data", (text: string) => {
       stdout += text;
       feed("stdout", text);
     });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      const text = chunk.toString();
+    child.stderr.setEncoding("utf8").on("data", (text: string) => {
       stderr += text;
       feed("stderr", text);
     });
@@ -361,8 +377,9 @@ function spawnCollect(binary: string, args: string[], opts: RunOptions): Promise
 }
 
 /**
- * Pull the JSON envelope out of possibly-noisy output (a banner, a progress line, an update
- * notice). Tries the whole string first, then the widest brace-delimited span.
+ * Pull the JSON envelope out of possibly-noisy output (a banner, progress events, an update
+ * notice). Tries the whole string first, then the widest brace-delimited span, then line by line
+ * from the end — where a lone `{` opens an envelope that was pretty-printed after other output.
  */
 export function parseEnvelope<T>(raw: string): CliEnvelope<T> | null {
   const text = raw.trim();
@@ -375,10 +392,9 @@ export function parseEnvelope<T>(raw: string): CliEnvelope<T> | null {
     const span = tryParse<T>(text.slice(first, last + 1));
     if (span) return span;
   }
-  // ndjson-ish fallback: the last line that parses on its own.
-  const lines = text.split(/\r?\n/).reverse();
-  for (const line of lines) {
-    const parsed = tryParse<T>(line.trim());
+  const lines = text.slice(0, last + 1).split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const parsed = tryParse<T>(lines[i] === "{" ? lines.slice(i).join("\n") : lines[i].trim());
     if (parsed) return parsed;
   }
   return null;
@@ -390,11 +406,24 @@ function tryParse<T>(text: string): CliEnvelope<T> | null {
     const value = JSON.parse(text) as unknown;
     if (typeof value !== "object" || value === null) return null;
     const envelope = value as CliEnvelope<T>;
-    // Distinguish the CLI envelope from any other JSON that happens to be on stdout.
+    // Distinguish the CLI envelope from any other JSON that happens to be on stdout. Progress
+    // events carry a `command` too, but only the envelope says whether the call succeeded.
+    if ("type" in envelope && !("success" in envelope)) return null;
     if ("success" in envelope || "data" in envelope || "command" in envelope) return envelope;
     return null;
   } catch {
     return null;
+  }
+}
+
+/** The text of a `{"type":"progress","message":…}` event; any other output line unchanged. */
+function progressText(line: string): string {
+  if (!line.startsWith("{")) return line;
+  try {
+    const event = JSON.parse(line) as { message?: unknown };
+    return typeof event.message === "string" ? event.message : line;
+  } catch {
+    return line;
   }
 }
 

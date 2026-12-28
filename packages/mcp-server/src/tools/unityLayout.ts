@@ -26,7 +26,7 @@ const SetTransformShape = {
 export const unitySetTransform: ToolDef<typeof SetTransformShape, EditResult> = {
   name: "unity_set_transform",
   description:
-    "Sets a scene GameObject's position, rotation (Euler degrees) and/or local scale, in local or world space. Only the provided fields change. Undo-wrapped; gated by safetyMode (confirm/autopilot + allowSceneWrites). Marks the scene dirty.",
+    "Sets a scene GameObject's position, rotation (Euler degrees) and/or local scale, in local or world space. Only the provided fields change. Undoable. Marks the scene dirty.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "scene",
@@ -61,7 +61,7 @@ const ReparentShape = {
 export const unityReparent: ToolDef<typeof ReparentShape, EditResult> = {
   name: "unity_reparent",
   description:
-    "Reparents a scene GameObject under a new parent (or to the scene root when no parent is given), optionally preserving world transform and setting a sibling index. Undo-wrapped; gated by safetyMode (confirm/autopilot + allowSceneWrites).",
+    "Reparents a scene GameObject under a new parent (or to the scene root when no parent is given), optionally preserving world transform and setting a sibling index. Undoable.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "scene",

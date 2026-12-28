@@ -152,13 +152,18 @@ function codexSnippet(entry: McpServerEntry, project: string): string {
     `# Unity Vibe OS MCP config (codex)`,
     `#`,
     `# Add this to ~/.codex/config.toml — or let the CLI write it for you:`,
-    `#   codex mcp add ${CODEX_SERVER_NAME} --env UVIBE_PROJECT=${project} -- ${entry.command} ${entry.args.join(" ")}`,
+    `#   codex mcp add ${CODEX_SERVER_NAME} --env ${[`UVIBE_PROJECT=${project}`, "--", entry.command, ...entry.args].map(shellArg).join(" ")}`,
     `#`,
     `# Then run \`codex\` from ${project}.`,
     ``,
   ].join("\n");
 
   return banner + block;
+}
+
+/** Double quotes, because they work in sh, cmd and PowerShell alike. Unity Hub's default name is "My project". */
+function shellArg(s: string): string {
+  return /^[\w@%+=:,./\\-]+$/.test(s) ? s : `"${s.replace(/["$`]/g, "\\$&")}"`;
 }
 
 /**

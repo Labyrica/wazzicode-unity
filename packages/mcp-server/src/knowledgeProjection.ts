@@ -1,23 +1,19 @@
 import type {
   BrainQueryMatch,
   BrainQueryResult,
-  KnowledgeBase,
   KnowledgeEntity,
   KnowledgeFact,
   KnowledgeFactValue,
   KnowledgeManifest,
   KnowledgeProvenance,
-  KnowledgeRelation,
 } from "@uvibe/project-brain";
 
 export const KNOWLEDGE_QUERY_MAX_BYTES = 16 * 1024;
 export const KNOWLEDGE_RELATION_QUERY_MAX_BYTES = 32 * 1024;
 
-const MAX_PRIMARY_FACTS = 3;
-const MAX_NEIGHBOR_FACTS = 0;
-const MAX_NEIGHBORS = 1;
+const MAX_FACTS = 3;
+const MAX_NEIGHBORS = 3;
 const MAX_ARRAY_VALUES = 8;
-const MAX_ID_CHARS = 240;
 const MAX_NAME_CHARS = 160;
 const MAX_PATH_CHARS = 320;
 const MAX_KEY_CHARS = 120;
@@ -25,169 +21,121 @@ const MAX_VALUE_CHARS = 320;
 const MAX_ARRAY_VALUE_CHARS = 120;
 const MAX_EVIDENCE_CHARS = 240;
 const MAX_MANIFEST_ERRORS = 5;
-const MAX_DIRTY_REASONS = 5;
 
 const BEHAVIOR_FACT_TOKENS = new Set([
   "build", "change", "construct", "consume", "coordinate", "drop", "handle", "load", "open",
   "persist", "read", "respond", "retry", "save", "schedule", "select", "spawn", "unlock", "update", "write",
 ]);
 
-export interface ProjectionCount {
-  total: number;
-  returned: number;
-  truncated: boolean;
-}
+/** Facts that a projected match shows as its kind, name, path or declaration, or through its other facts. */
+const IMPLIED_FACTS = new Set([
+  "path", "directory", "assetType", "language", "name", "symbol", "isUnityProject", "productName", "declaredTypeCount",
+  "declarationKind", "qualifiedName", "namespace", "baseTypes", "memberSignatureCount",
+]);
 
-export interface KnowledgeProjectionOptions {
-  knowledge?: KnowledgeBase;
-  queryLimit?: number;
-  maxBytes?: number;
-}
-
-export function projectBrainQuery(
-  result: BrainQueryResult,
-  options: KnowledgeProjectionOptions = {}
-) {
-  const maxBytes = options.maxBytes ?? KNOWLEDGE_QUERY_MAX_BYTES;
-  const relationCounts = countRelations(options.knowledge?.relations ?? []);
+/**
+ * What a model needs to know about each match and where to check it. An entity's own path and values are
+ * not repeated as provenance, and counts appear only where something was left out.
+ */
+export function projectBrainQuery(result: BrainQueryResult) {
+  const fromGraph = result.matchedBy === "relations";
+  const maxBytes = fromGraph ? KNOWLEDGE_RELATION_QUERY_MAX_BYTES : KNOWLEDGE_QUERY_MAX_BYTES;
   const queryTokens = tokenize(result.query);
-  const projected = result.matches.map((match) =>
-    projectMatch(
-      match,
-      relationCounts.get(match.entity.id) ?? match.neighbors.length,
-      queryTokens
-    )
-  );
   const matches: ReturnType<typeof projectMatch>[] = [];
-
-  for (const match of projected) {
-    const candidate = buildProjectedQuery(result, [...matches, match], maxBytes, options.queryLimit);
-    if (serializedBytes(candidate) > maxBytes) break;
-    matches.push(match);
+  let bytes = 0;
+  for (const match of result.matches) {
+    const projected = projectMatch(match, queryTokens, fromGraph);
+    bytes += Buffer.byteLength(JSON.stringify(projected), "utf8") + 1;
+    if (bytes > maxBytes) break;
+    matches.push(projected);
   }
-
-  return buildProjectedQuery(result, matches, maxBytes, options.queryLimit);
-}
-
-export function projectKnowledgeManifest(manifest: KnowledgeManifest) {
-  const errors = manifest.coverage.errors.slice(0, MAX_MANIFEST_ERRORS).map((error) => ({
-    path: clipPath(error.path),
-    message: clipText(error.message, MAX_VALUE_CHARS),
-  }));
-  const reasons = manifest.dirty.reasons.slice(-MAX_DIRTY_REASONS).map((reason) => ({
-    at: reason.at,
-    change: clipText(reason.change, MAX_VALUE_CHARS),
-  }));
-
   return {
-    schemaVersion: manifest.schemaVersion,
-    generatedAt: manifest.generatedAt,
-    project: {
-      id: clipMiddle(manifest.project.id, MAX_ID_CHARS),
-      path: manifest.project.path,
-      name: clipText(manifest.project.name, MAX_NAME_CHARS),
-      isUnityProject: manifest.project.isUnityProject,
-    },
-    coverage: {
-      cap: manifest.coverage.cap,
-      discovered: manifest.coverage.discovered,
-      scanned: manifest.coverage.scanned,
-      complete: manifest.coverage.complete,
-      truncated: manifest.coverage.truncated,
-      counts: manifest.coverage.counts,
-      scopes: manifest.coverage.scopes,
-      errors,
-      errorCount: count(manifest.coverage.errors.length, errors.length),
-    },
-    fingerprint: {
-      algorithm: manifest.fingerprint.algorithm,
-      source: clipText(manifest.fingerprint.source, MAX_VALUE_CHARS),
-      content: clipText(manifest.fingerprint.content, MAX_VALUE_CHARS),
-    },
-    dirty: {
-      value: manifest.dirty.value,
-      reasons,
-      reasonCount: count(manifest.dirty.reasons.length, reasons.length),
-    },
-  };
-}
-
-function buildProjectedQuery(
-  result: BrainQueryResult,
-  matches: ReturnType<typeof projectMatch>[],
-  maxBytes: number,
-  queryLimit: number | undefined
-) {
-  const projected = {
-    query: clipText(result.query, MAX_VALUE_CHARS),
-    generatedAt: result.generatedAt,
+    matchedBy: result.matchedBy,
     matches,
-    matchCount: count(result.matches.length, matches.length),
-    queryLimit: {
-      value: queryLimit ?? null,
-      reached: queryLimit !== undefined && result.matches.length >= queryLimit,
-    },
-    output: {
-      maxBytes,
-      bytes: 0,
-      truncated: matches.length < result.matches.length,
-    },
+    ...(fromGraph && result.total > matches.length ? { omitted: result.total - matches.length } : {}),
   };
-  projected.output.bytes = stableSerializedBytes(projected);
-  return projected;
 }
 
-function projectMatch(
-  match: BrainQueryMatch,
-  totalNeighbors: number,
-  queryTokens: string[]
-) {
-  const nameTokens = new Set(tokenize(match.entity.name));
+export function projectKnowledgeManifest({ project, coverage }: KnowledgeManifest) {
+  return {
+    name: clipText(project.name, MAX_NAME_CHARS),
+    ...projectCoverage(coverage),
+    counts: coverage.counts,
+  };
+}
+
+export function projectCoverage({ complete, scanned, discovered, errors }: KnowledgeManifest["coverage"]) {
+  return {
+    coverage: complete ? "complete" : `partial: ${scanned} of ${discovered} files, ${errors.length} errors`,
+    ...(errors.length
+      ? {
+          errors: errors.slice(0, MAX_MANIFEST_ERRORS).map((error) => ({
+            path: clipPath(error.path),
+            message: clipText(error.message, MAX_VALUE_CHARS),
+          })),
+        }
+      : {}),
+  };
+}
+
+function projectMatch(match: BrainQueryMatch, queryTokens: string[], fromGraph: boolean) {
+  const { entity } = match;
+  const nameTokens = new Set(tokenize(entity.name));
   const factQueryTokens = queryTokens.filter((token) =>
     !nameTokens.has(token) || BEHAVIOR_FACT_TOKENS.has(token));
-  const neighbors = match.neighbors.slice(0, MAX_NEIGHBORS).map((neighbor) => ({
-    relation: projectRelation(neighbor.relation, match.entity.id),
-    entity: projectEntity(neighbor.entity, MAX_NEIGHBOR_FACTS),
-  }));
+  const known = entity.facts.filter((fact) => !IMPLIED_FACTS.has(fact.key) && fact.value !== false);
+  const facts = selectFacts(known, factQueryTokens.length ? factQueryTokens : queryTokens, fromGraph);
+  const neighbors = match.neighbors
+    .slice(0, MAX_NEIGHBORS)
+    .map(({ relation, direction, entity: neighbor }) => ({
+      relation: relation.kind,
+      direction,
+      ...projectSource(relation.provenance, [entity.path, neighbor.path, entity.name, neighbor.name]),
+      entity: projectEntity(neighbor),
+    }));
   return {
-    score: match.score,
-    entity: projectEntity(
-      match.entity,
-      MAX_PRIMARY_FACTS,
-      factQueryTokens.length ? factQueryTokens : queryTokens
-    ),
-    neighbors,
-    neighborCount: count(totalNeighbors, neighbors.length),
+    ...(fromGraph ? {} : { score: match.score }),
+    entity: { ...projectEntity(entity), ...projectDeclaration(entity) },
+    ...(match.via
+      ? { relation: match.via.kind, ...projectSource({ ...match.via.provenance, evidence: undefined }, [entity.path]) }
+      : {}),
+    ...(facts.length ? { facts: facts.map((fact) => projectFact(fact, entity.path)) } : {}),
+    ...(facts.length && facts.length < known.length ? { factCount: known.length } : {}),
+    ...(neighbors.length ? { neighbors } : {}),
+    ...(neighbors.length < match.neighborCount ? { neighborCount: match.neighborCount } : {}),
   };
 }
 
-function projectEntity(
-  entity: KnowledgeEntity,
-  factLimit: number,
-  queryTokens: string[] = []
-) {
-  const facts = selectFacts(entity.facts, factLimit, queryTokens).map(projectFact);
+function projectEntity(entity: KnowledgeEntity) {
   return {
-    id: clipMiddle(entity.id, MAX_ID_CHARS),
     kind: entity.kind,
     name: clipText(entity.name, MAX_NAME_CHARS),
     ...(entity.path ? { path: clipPath(entity.path) } : {}),
-    scope: entity.scope,
-    facts,
-    factCount: count(entity.facts.length, facts.length),
+    ...(entity.scope === "external" ? { scope: entity.scope } : {}),
   };
 }
 
-function selectFacts(
-  facts: KnowledgeFact[],
-  limit: number,
-  queryTokens: string[]
-): KnowledgeFact[] {
-  if (queryTokens.length === 0) return facts.slice(0, limit);
+function projectDeclaration(entity: KnowledgeEntity) {
+  const find = (key: string) => entity.facts.find((fact) => fact.key === key);
+  const declaration = find("declarationKind");
+  if (!declaration) return {};
+  const qualifiedName = String(find("qualifiedName")?.value ?? entity.name);
+  const baseTypes = find("baseTypes")?.value;
+  return {
+    ...(declaration.provenance.line === undefined ? {} : { line: declaration.provenance.line }),
+    ...(qualifiedName === entity.name ? {} : { qualifiedName: clipText(qualifiedName, MAX_VALUE_CHARS) }),
+    ...(declaration.value === "class" ? {} : { declarationKind: declaration.value }),
+    ...(baseTypes === undefined ? {} : { extends: projectFactValue(baseTypes).value }),
+  };
+}
+
+/** The facts that match the query, then the first others unless the graph has already given the answer. */
+function selectFacts(facts: KnowledgeFact[], queryTokens: string[], onlyRelevant: boolean): KnowledgeFact[] {
   return facts
     .map((fact, index) => ({ fact, index, relevance: factRelevance(fact, queryTokens) }))
+    .filter(({ relevance }) => relevance > 0 || !onlyRelevant)
     .sort((left, right) => right.relevance - left.relevance || left.index - right.index)
-    .slice(0, limit)
+    .slice(0, MAX_FACTS)
     .map(({ fact }) => fact);
 }
 
@@ -205,68 +153,33 @@ function factRelevance(fact: KnowledgeFact, queryTokens: string[]): number {
     : relevance;
 }
 
-function projectFact(fact: KnowledgeFact) {
-  const projectedValue = projectFactValue(fact.value);
+function projectFact(fact: KnowledgeFact, entityPath: string | undefined) {
   return {
     key: clipText(fact.key, MAX_KEY_CHARS),
-    value: projectedValue.value,
-    ...(projectedValue.valueCount ? { valueCount: projectedValue.valueCount } : {}),
-    provenance: projectProvenance(fact.provenance),
-    ...(fact.confidence === undefined ? {} : { confidence: fact.confidence }),
+    ...projectFactValue(fact.value),
+    ...projectSource(fact.provenance, [entityPath, fact.value]),
   };
 }
 
-function projectFactValue(value: KnowledgeFactValue): {
-  value: KnowledgeFactValue;
-  valueCount?: ProjectionCount;
-} {
+function projectFactValue(value: KnowledgeFactValue): { value: KnowledgeFactValue; valueCount?: number } {
   if (Array.isArray(value)) {
-    const values = value
-      .slice(0, MAX_ARRAY_VALUES)
-      .map((entry) => clipText(entry, MAX_ARRAY_VALUE_CHARS));
-    return { value: values, valueCount: count(value.length, values.length) };
+    return {
+      value: value.slice(0, MAX_ARRAY_VALUES).map((entry) => clipText(entry, MAX_ARRAY_VALUE_CHARS)),
+      ...(value.length > MAX_ARRAY_VALUES ? { valueCount: value.length } : {}),
+    };
   }
-  return {
-    value: typeof value === "string" ? clipText(value, MAX_VALUE_CHARS) : value,
-  };
+  return { value: typeof value === "string" ? clipText(value, MAX_VALUE_CHARS) : value };
 }
 
-function projectRelation(relation: KnowledgeRelation, matchedEntityId: string) {
+/** The line, with the file and the source text unless they are already `shown` next to it. */
+function projectSource({ path, line, evidence }: KnowledgeProvenance, shown: Array<KnowledgeFactValue | undefined>) {
   return {
-    kind: relation.kind,
-    direction: relation.from === matchedEntityId ? "outgoing" : "incoming",
-    provenance: projectProvenance(relation.provenance),
-    ...(relation.confidence === undefined ? {} : { confidence: relation.confidence }),
-  };
-}
-
-function projectProvenance(provenance: KnowledgeProvenance) {
-  const evidence = provenance.evidence
-    ? clipText(provenance.evidence, MAX_EVIDENCE_CHARS)
-    : undefined;
-  return {
-    source: provenance.source,
-    path: clipPath(provenance.path),
-    ...(provenance.line === undefined ? {} : { line: provenance.line }),
-    ...(evidence === undefined ? {} : { evidence }),
-    ...(provenance.evidence && provenance.evidence !== evidence
-      ? { evidenceTruncated: true }
+    ...(shown.includes(path) ? {} : { path: clipPath(path) }),
+    ...(line === undefined ? {} : { line }),
+    ...(evidence && !shown.includes(evidence.replace(/[\s;{]+$/, ""))
+      ? { evidence: clipText(evidence, MAX_EVIDENCE_CHARS) }
       : {}),
-    ...(provenance.heuristic === undefined ? {} : { heuristic: provenance.heuristic }),
   };
-}
-
-function count(total: number, returned: number): ProjectionCount {
-  return { total, returned, truncated: returned < total };
-}
-
-function countRelations(relations: KnowledgeRelation[]): Map<string, number> {
-  const counts = new Map<string, number>();
-  for (const relation of relations) {
-    counts.set(relation.from, (counts.get(relation.from) ?? 0) + 1);
-    counts.set(relation.to, (counts.get(relation.to) ?? 0) + 1);
-  }
-  return counts;
 }
 
 function tokenize(value: string): string[] {
@@ -328,17 +241,6 @@ function clipMiddle(value: string, maxChars: number): string {
   const left = Math.ceil((maxChars - 1) / 2);
   const right = Math.floor((maxChars - 1) / 2);
   return `${value.slice(0, left)}…${value.slice(value.length - right)}`;
-}
-
-function stableSerializedBytes(value: { output: { bytes: number } }): number {
-  let bytes = serializedBytes(value);
-  for (let attempt = 0; attempt < 3; attempt++) {
-    value.output.bytes = bytes;
-    const next = serializedBytes(value);
-    if (next === bytes) return bytes;
-    bytes = next;
-  }
-  return bytes;
 }
 
 function serializedBytes(value: unknown): number {

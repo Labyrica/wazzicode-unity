@@ -477,7 +477,7 @@ function summarizeVerify(value: unknown): QaVerifySummary | undefined {
     ...(typeof value.consoleErrorCount === "number"
       ? { consoleErrorCount: value.consoleErrorCount }
       : {}),
-    problemCount: rawProblems.length,
+    problemCount: countLogs(rawProblems),
     problems: prioritizedProblems.slice(0, QA_PROBLEM_LIMIT).map(trimConsoleLog),
     problemsTruncated: rawProblems.length > QA_PROBLEM_LIMIT,
     ...(value.tests !== undefined ? { tests: summarizeTests(value.tests) } : {}),
@@ -577,7 +577,7 @@ function summarizeSmokeTest(value: SmokeTestResult): QaSmokeTestSummary {
 
 function summarizeConsole(value: ConsoleLogsResult): QaConsoleSummary {
   return {
-    logCount: value.logs.length,
+    logCount: countLogs(value.logs),
     logs: value.logs.slice(0, QA_SMOKE_LOG_LIMIT).map(trimConsoleLog),
     logsTruncated: value.logs.length > QA_SMOKE_LOG_LIMIT,
     bufferSize: value.bufferSize,
@@ -643,6 +643,10 @@ function isTestState(value: unknown): value is TestRunStatus["state"] {
     value === "cancelled" ||
     value === "not_found"
   );
+}
+
+function countLogs(logs: ConsoleLog[]): number {
+  return logs.reduce((sum, { count = 1 }) => sum + count, 0);
 }
 
 function trimConsoleLog(value: ConsoleLog): ConsoleLog {

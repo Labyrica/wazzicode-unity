@@ -85,15 +85,24 @@ export async function dispatch(argv: string[]): Promise<CommandResult> {
   return handler(g, parsed);
 }
 
+/** process.exit drops what a pipe has not taken yet, which is everything after the first 64 KB. */
+function print(stream: NodeJS.WriteStream, text: string | undefined): Promise<void> {
+  return new Promise((resolve) => {
+    if (!text) return resolve();
+    stream.once("error", () => resolve()); // The reader is gone.
+    stream.write(text, () => resolve());
+  });
+}
+
 export async function main(argv: string[]): Promise<void> {
   try {
     const r = await dispatch(argv);
-    if (r.stdout) process.stdout.write(r.stdout);
-    if (r.stderr) process.stderr.write(r.stderr);
+    await print(process.stdout, r.stdout);
+    await print(process.stderr, r.stderr);
     process.exit(r.exitCode);
   } catch (e: unknown) {
     const msg = e instanceof Error ? (e.stack ?? e.message) : String(e);
-    process.stderr.write(msg + "\n");
+    await print(process.stderr, msg + "\n");
     process.exit(1);
   }
 }

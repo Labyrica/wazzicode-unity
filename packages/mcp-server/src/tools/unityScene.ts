@@ -21,7 +21,7 @@ const OpenSceneShape = {
 export const unityOpenScene: ToolDef<typeof OpenSceneShape, unknown> = {
   name: "unity_open_scene",
   description:
-    "Opens a scene in single mode (closing the current scenes), so Claude can traverse the project without you switching scenes by hand. Refuses to discard unsaved changes unless discardUnsavedChanges:true (returns UNSAVED_CHANGES listing the dirty scenes). Returns the resulting open-scenes summary. Not gated — works in read_only.",
+    "Opens a scene in single mode (closing the current scenes), so Claude can traverse the project without you switching scenes by hand. Refuses to discard unsaved changes unless discardUnsavedChanges:true (returns UNSAVED_CHANGES listing the dirty scenes). Returns the resulting open-scenes summary.",
   requires: ["unity_bridge"],
   inputShape: OpenSceneShape,
   async run(args, ctx) {
@@ -63,7 +63,7 @@ const LoadAdditiveShape = {
 export const unityLoadSceneAdditive: ToolDef<typeof LoadAdditiveShape, unknown> = {
   name: "unity_load_scene_additive",
   description:
-    "Loads a scene additively (kept open alongside the current scenes) — useful for multi-scene setups or comparing two scenes. Additive loading never discards unsaved work. Returns the resulting open-scenes summary. Not gated — works in read_only.",
+    "Loads a scene additively (kept open alongside the current scenes) — useful for multi-scene setups or comparing two scenes. Additive loading never discards unsaved work. Returns the resulting open-scenes summary.",
   requires: ["unity_bridge"],
   inputShape: LoadAdditiveShape,
   async run(args, ctx) {

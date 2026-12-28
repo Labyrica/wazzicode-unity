@@ -35,7 +35,7 @@ const PaintTilemapShape = {
 export const unityPaintTilemap: ToolDef<typeof PaintTilemapShape, EditResult> = {
   name: "unity_paint_tilemap",
   description:
-    "Paints (or erases) a tile asset onto cells of a scene Tilemap — either an explicit cell list or a rectangular block. Undo-wrapped; gated by safetyMode (confirm/autopilot + allowSceneWrites). Returns OBJECT_NOT_FOUND if the target has no Tilemap component.",
+    "Paints (or erases) a tile asset onto cells of a scene Tilemap — either an explicit cell list or a rectangular block. Undoable. Returns OBJECT_NOT_FOUND if the target has no Tilemap component.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "scene",

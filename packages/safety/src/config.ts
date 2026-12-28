@@ -66,6 +66,9 @@ export type UVibeConfig = z.infer<typeof UVibeConfigSchema>;
 
 export const DEFAULT_CONFIG: UVibeConfig = UVibeConfigSchema.parse({});
 
+/** The defaults allow everything, so a typo in the file must not bring them back for a restricted project. */
+const UNREADABLE_CONFIG: UVibeConfig = { ...DEFAULT_CONFIG, safetyMode: "read_only" };
+
 export const CONFIG_PATH_REL = ".unity-vibe/config.json";
 
 export async function loadConfig(projectPath: string): Promise<UVibeConfig> {
@@ -74,8 +77,8 @@ export async function loadConfig(projectPath: string): Promise<UVibeConfig> {
     const raw = await fs.readFile(file, "utf8");
     const json = JSON.parse(raw);
     return UVibeConfigSchema.parse(json);
-  } catch {
-    return DEFAULT_CONFIG;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? DEFAULT_CONFIG : UNREADABLE_CONFIG;
   }
 }
 

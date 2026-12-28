@@ -87,7 +87,7 @@ const POLL_MS = 3000;
 export const unityAddPackage: ToolDef<typeof AddShape, PackageAddResult> = {
   name: "unity_add_package",
   description:
-    "Adds a Unity package through the Package Manager (Client.Add), e.g. com.unity.cloud.gltfast so .glb/.gltf files import. Waits until the package resolves (downloads can take a minute or more), then Unity recompiles — follow with unity_wait_for_compile. Registry names or https git URLs only. Gated by safetyMode (confirm/autopilot; asset target).",
+    "Adds a Unity package through the Package Manager (Client.Add), e.g. com.unity.cloud.gltfast so .glb/.gltf files import. Waits until the package resolves (downloads can take a minute or more), then Unity recompiles — follow with unity_wait_for_compile. Registry names or https git URLs only.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "asset",

@@ -11,7 +11,7 @@ const InputShape = {
     .min(1)
     .max(8)
     .optional()
-    .describe("Distance multiplier from the object's bounds. Larger = more zoomed out. Default 3.5."),
+    .describe("Distance multiplier from the object's bounds. Larger = more zoomed out. Default 4, which just fits the whole object."),
   save: z.boolean().optional(),
   format: z
     .enum(["png", "jpg"])
@@ -33,7 +33,7 @@ export const unityCaptureSelected: ToolDef<typeof InputShape, ScreenshotResult> 
       {
         width: args.width ?? 768,
         height: args.height ?? 768,
-        paddingFactor: args.paddingFactor ?? 3.5,
+        paddingFactor: args.paddingFactor ?? 4,
         format: args.format ?? "png",
         quality: args.quality ?? 80,
       },

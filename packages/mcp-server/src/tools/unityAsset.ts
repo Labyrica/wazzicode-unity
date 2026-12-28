@@ -20,7 +20,7 @@ const ImportAssetShape = {
 export const unityImportAsset: ToolDef<typeof ImportAssetShape, EditResult> = {
   name: "unity_import_asset",
   description:
-    "Imports or reimports an asset into the project — optionally copying an external file (sourcePath) into Assets/ first, then running AssetDatabase.ImportAsset so Unity generates the .meta and processes it. Gated by safetyMode (confirm/autopilot; asset target).",
+    "Imports or reimports an asset into the project — optionally copying an external file (sourcePath) into Assets/ first, then running AssetDatabase.ImportAsset so Unity generates the .meta and processes it.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "asset",
@@ -58,7 +58,7 @@ const SliceSpriteShape = {
 export const unitySliceSprite: ToolDef<typeof SliceSpriteShape, EditResult> = {
   name: "unity_slice_sprite",
   description:
-    "Slices a texture into multiple sprites on a regular grid (sets the importer to Sprite/Multiple, builds the sprite rects, and reimports). Specify cell size or a column/row count. Gated by safetyMode (confirm/autopilot; asset target).",
+    "Slices a texture into multiple sprites on a regular grid (sets the importer to Sprite/Multiple, builds the sprite rects, and reimports). Specify cell size or a column/row count.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "asset",

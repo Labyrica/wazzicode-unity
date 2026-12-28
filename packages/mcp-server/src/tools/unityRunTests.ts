@@ -2,7 +2,8 @@ import { z } from "zod";
 import { ToolDef } from "../registry.js";
 import { BRIDGE_METHODS, bridgeCall, isUnknownMethodError } from "./_helpers.js";
 import { reportProgress } from "../interaction.js";
-import { TestRunStatus, ToolEnvelope, err, isErrorCode } from "@uvibe/core";
+import { unityWaitForCompile } from "./unityWaitForCompile.js";
+import { CompileStatus, TestRunStatus, ToolEnvelope, err, isErrorCode } from "@uvibe/core";
 
 /** Single long-poll round is capped server-side; re-issue until our own deadline. */
 const AWAIT_WINDOW_MS = 25_000;
@@ -12,7 +13,7 @@ const InputShape = {
   filter: z
     .string()
     .optional()
-    .describe("Run only tests whose full name matches this (e.g. 'MyNamespace.MyTests')."),
+    .describe("Full name of a test, class or namespace to run (e.g. 'MyNamespace.MyTests')."),
   timeoutMs: z
     .number()
     .int()
@@ -37,10 +38,13 @@ export const unityRunTests: ToolDef<typeof InputShape, TestRunStatus> = {
     const tick = (message: string) => reportProgress(ctx, ++step, undefined, message);
     tick(`starting ${mode} tests…`);
 
-    const started = await bridgeCall<TestRunStatus>(ctx.bridge, BRIDGE_METHODS.testRun, {
-      mode,
-      filter: args.filter,
-    });
+    const startRun = () => bridgeCall<TestRunStatus>(ctx.bridge, BRIDGE_METHODS.testRun, { mode, filter: args.filter });
+    let started = await startRun();
+    if (!started.ok && started.error.code === "UNITY_COMPILING") {
+      const compiled = (await unityWaitForCompile.run({ timeoutMs: Math.min(timeoutMs, 300_000) }, ctx)) as ToolEnvelope<CompileStatus>;
+      if (!compiled.ok) return compiled;
+      started = await startRun();
+    }
     if (!started.ok) return started; // e.g. TEST_FRAMEWORK_MISSING
 
     const runId = started.data.runId;
@@ -123,6 +127,9 @@ export const unityRunTests: ToolDef<typeof InputShape, TestRunStatus> = {
       if (status.data.state !== "running") {
         if (status.data.failed && status.data.failed > 0) {
           status.warnings.push(`${status.data.failed} test(s) failed.`);
+        }
+        if (args.filter?.trim() && status.data.total === 0) {
+          status.warnings.push(`No tests matched filter '${args.filter}'. It takes the full name of a test, class or namespace.`);
         }
         return status;
       }

@@ -85,7 +85,7 @@ const CreateShape = {
 export const unityCreateScript: ToolDef<typeof CreateShape, ScriptEditResult> = {
   name: "unity_create_script",
   description:
-    "Creates a new C# script file under Assets/ with the given contents and triggers a Unity import/recompile. Gated by safetyMode (confirm/autopilot + allowScriptWrites). Follow with unity_verify to confirm it compiles. To change an existing file, use unity_apply_text_edits or unity_script_edit instead.",
+    "Creates a new C# script file under Assets/ with the given contents and triggers a Unity import/recompile. Follow with unity_verify to confirm it compiles. To change an existing file, use unity_apply_text_edits or unity_script_edit instead.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "script",
@@ -117,7 +117,7 @@ const ApplyEditsShape = {
 export const unityApplyTextEdits: ToolDef<typeof ApplyEditsShape, ScriptEditResult> = {
   name: "unity_apply_text_edits",
   description:
-    "Applies one or more deterministic line/column range edits to a source file (1-based line & column; end is exclusive). Ranges must be disjoint; they are applied atomically and the file is re-imported. This is the precise, always-correct editing path — get exact positions from unity_read_script / unity_find_in_file. Gated by safetyMode (confirm/autopilot + allowScriptWrites).",
+    "Applies one or more deterministic line/column range edits to a source file (1-based line & column; end is exclusive). Ranges must be disjoint; they are applied atomically and the file is re-imported. This is the precise, always-correct editing path — get exact positions from unity_read_script / unity_find_in_file.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "script",
@@ -151,7 +151,7 @@ const StructuredEditSchema = z.object({
   position: z.string().optional().describe("insert_method: 'end_of_class' (default) | 'after' | 'before'. anchor_insert: 'after' (default) | 'before'."),
   anchor: z.string().optional().describe("Regex (anchor_* ops) locating where to insert/replace/delete."),
   ignoreCase: z.boolean().optional().describe("Case-insensitive anchor match."),
-  newText: z.string().optional().describe("Code to insert or replace with (not needed for delete ops)."),
+  newText: z.string().optional().describe("Code to insert or replace with (not needed for delete ops). replace_method keeps the comments and attributes above the signature unless newText starts with its own."),
 });
 
 const ScriptEditShape = {
@@ -164,7 +164,7 @@ const ScriptEditShape = {
 export const unityScriptEdit: ToolDef<typeof ScriptEditShape, ScriptEditResult> = {
   name: "unity_script_edit",
   description:
-    "Structured C# editing: replace/insert/delete a whole method by name, or insert/replace/delete at a regex anchor, plus prepend/append. Brace matching ignores braces inside strings & comments. Use this for 'rewrite this method' / 'add a method to this class' without computing exact offsets; fall back to unity_apply_text_edits when you need byte precision. Gated by safetyMode (confirm/autopilot + allowScriptWrites).",
+    "Structured C# editing: replace/insert/delete a whole method by name, or insert/replace/delete at a regex anchor, plus prepend/append. Brace matching ignores braces inside strings & comments. Use this for 'rewrite this method' / 'add a method to this class' without computing exact offsets; fall back to unity_apply_text_edits when you need byte precision.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "script",

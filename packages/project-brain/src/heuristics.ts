@@ -32,14 +32,7 @@ export async function analyzeScripts(projectPath: string, scripts: string[]): Pr
 
   // The scanner applies and reports the project-wide cap. Never take a second,
   // silent sample here: totalScripts and every derived count cover the same set.
-  for (const rel of scripts) {
-    const abs = path.join(projectPath, rel);
-    let text: string;
-    try {
-      text = await fs.readFile(abs, "utf8");
-    } catch {
-      continue;
-    }
+  for await (const [rel, text] of readTexts(projectPath, scripts)) {
     if (/:\s*MonoBehaviour\b/.test(text)) out.monoBehaviours++;
     if (/:\s*ScriptableObject\b/.test(text)) {
       const m = /class\s+(\w+)\s*:\s*ScriptableObject\b/.exec(text);
@@ -57,6 +50,18 @@ export async function analyzeScripts(projectPath: string, scripts: string[]): Pr
   out.singletons = unique(out.singletons).sort();
   out.scriptableObjectTypes = unique(out.scriptableObjectTypes).sort();
   return out;
+}
+
+/** The readable scripts in order, read ahead in batches so that disk latency does not add up per file. */
+async function* readTexts(projectPath: string, scripts: string[]): AsyncGenerator<[string, string]> {
+  const batchSize = 32;
+  for (let start = 0; start < scripts.length; start += batchSize) {
+    const batch = scripts.slice(start, start + batchSize);
+    const texts = await Promise.all(
+      batch.map((rel) => fs.readFile(path.join(projectPath, rel), "utf8").catch(() => null)),
+    );
+    for (const [i, text] of texts.entries()) if (text !== null) yield [batch[i], text];
+  }
 }
 
 function unique<T>(arr: T[]): T[] {

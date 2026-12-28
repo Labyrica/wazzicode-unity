@@ -6,7 +6,7 @@ import { autoLaunchEditor } from "./_editorReady.js";
 import { reportProgress, withRelayedProgress } from "../interaction.js";
 import { unityWaitForCompile } from "./unityWaitForCompile.js";
 import { unityRefreshAssets } from "./unityRefreshAssets.js";
-import { unityGetConsoleLogs } from "./unityGetConsoleLogs.js";
+import { CONSOLE_CAPACITY, joinRepeats, readConsoleLogs } from "./unityGetConsoleLogs.js";
 import { unityRunTests } from "./unityRunTests.js";
 
 /**
@@ -26,6 +26,8 @@ const InputShape = {
     .optional()
     .describe("Start the Unity Editor through Unity's CLI when none is running (default: the autoLaunchEditor config flag, on)."),
 };
+
+const MAX_LISTED_ERRORS = 100;
 
 export const unityVerify: ToolDef<typeof InputShape, unknown> = {
   name: "unity_verify",
@@ -107,7 +109,6 @@ export const unityVerify: ToolDef<typeof InputShape, unknown> = {
         if (total === 0) {
           if (args.testFilter?.trim()) {
             testsPassed = false;
-            warnings.push(`No tests matched filter '${args.testFilter}'.`);
           } else {
             warnings.push("Test run completed but discovered no tests; verification did not fail for that alone.");
           }
@@ -127,9 +128,12 @@ export const unityVerify: ToolDef<typeof InputShape, unknown> = {
     }
 
     const problems = uniqueLogs(initialProblems, postTestProblems);
-    const consoleErrorCount = problems.filter((log) =>
-      log.type === "Error" || log.type === "Assert" || log.type === "Exception"
-    ).length;
+    const isError = (log: ConsoleLogsResult["logs"][number]) =>
+      log.type === "Error" || log.type === "Assert" || log.type === "Exception";
+    const errors = problems.filter(isError);
+    const consoleErrorCount = errors.length;
+    const listedErrors = joinRepeats(errors, MAX_LISTED_ERRORS);
+    const listedWarnings = joinRepeats(problems.filter((log) => !isError(log)), problems.length);
     const verdict = {
       pass:
         refreshVerified &&
@@ -143,7 +147,7 @@ export const unityVerify: ToolDef<typeof InputShape, unknown> = {
       errorCount: compile.errorCount,
       warningCount: compile.warningCount,
       consoleErrorCount,
-      problems,
+      problems: [...listedErrors.logs, ...listedWarnings.logs],
       tests,
     };
     if (compile.isCompiling) warnings.push("Compilation did not settle before the timeout.");
@@ -151,6 +155,8 @@ export const unityVerify: ToolDef<typeof InputShape, unknown> = {
     if (!consoleReadable) warnings.push("Console checks were incomplete; verification cannot pass.");
     if (!testsPassed) warnings.push("Tests did not pass.");
     if (consoleErrorCount > 0) warnings.push(`${consoleErrorCount} console error/assert/exception log(s) prevent verification from passing.`);
+
+    if (listedErrors.truncated) warnings.push(`Only the latest ${MAX_LISTED_ERRORS} different console errors are listed.`);
 
     return ok(verdict, { source: ctx.bridge.source, durationMs: 0 }, warnings);
   },
@@ -161,14 +167,14 @@ async function inspectConsole(
   sinceTimestamp?: number,
   label = "console"
 ): Promise<{ logs: ConsoleLogsResult["logs"]; readable: boolean; warnings: string[] }> {
-  const visibleEnv = (await unityGetConsoleLogs.run(
+  const visibleEnv = await readConsoleLogs(
     {
       level: "warning_or_error",
       limit: 50,
       ...(sinceTimestamp !== undefined ? { sinceTimestamp } : {}),
     },
     ctx
-  )) as ToolEnvelope<ConsoleLogsResult>;
+  );
   if (!visibleEnv.ok) {
     return {
       logs: [],
@@ -183,14 +189,14 @@ async function inspectConsole(
     visibleEnv.data.truncated || logs.length >= 50;
   if (!needsHiddenErrorProbe) return { logs, readable: true, warnings };
 
-  const errorEnv = (await unityGetConsoleLogs.run(
+  const errorEnv = await readConsoleLogs(
     {
       level: "error",
-      limit: 50,
+      limit: CONSOLE_CAPACITY,
       ...(sinceTimestamp !== undefined ? { sinceTimestamp } : {}),
     },
     ctx
-  )) as ToolEnvelope<ConsoleLogsResult>;
+  );
   if (!errorEnv.ok) {
     return {
       logs,

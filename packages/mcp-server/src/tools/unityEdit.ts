@@ -18,7 +18,7 @@ const SetFieldShape = {
       "New value, shaped to the field type. Primitives for int/float/bool/string; enum name or index for enums; " +
         "{x,y,z}/{r,g,b,a}/{x,y,z,w} (or positional arrays) for vectors/colors; {x,y,z} euler or {x,y,z,w} for quaternions; " +
         "{x,y} / {x,y,z} for int-vectors; {x,y,width,height} for Rect/RectInt; {center,size} for Bounds, {position,size} for BoundsInt; " +
-        "a layer name, array of layer names, or bitmask for LayerMask; {path|guid} for object references. " +
+        "a layer name, array of layer names, or bitmask for LayerMask; {path|guid|instanceId} for object references. " +
         "Custom serializable structs take a nested object keyed by sub-field names; arrays/lists take a JSON array (recursively)."
     ),
   instanceId: z.number().int().optional().describe("Target by instanceId (preferred)."),
@@ -28,7 +28,7 @@ const SetFieldShape = {
 export const unitySetSerializedField: ToolDef<typeof SetFieldShape, EditResult> = {
   name: "unity_set_serialized_field",
   description:
-    "Sets a serialized field on a component of a scene GameObject (via SerializedObject), recorded as an Undo step. Gated by safetyMode (requires confirm/autopilot + allowSceneWrites). Marks the scene dirty; call unity_save_scene to persist.",
+    "Sets a serialized field on a component of a scene GameObject (via SerializedObject), recorded as an Undo step. Marks the scene dirty; call unity_save_scene to persist.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "scene",
@@ -53,7 +53,7 @@ const AddComponentShape = {
 export const unityAddComponent: ToolDef<typeof AddComponentShape, EditResult> = {
   name: "unity_add_component",
   description:
-    "Adds a component to a scene GameObject (Undo.AddComponent). Gated by safetyMode (confirm/autopilot + allowSceneWrites). Marks the scene dirty.",
+    "Adds a component to a scene GameObject (Undo.AddComponent). Marks the scene dirty.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "scene",
@@ -74,12 +74,13 @@ const CreateGoShape = {
     .optional()
     .describe("Create a primitive instead of an empty GameObject."),
   parentPath: z.string().optional().describe("Hierarchy path of the parent to nest under."),
+  parentInstanceId: z.number().int().optional().describe("Parent by instanceId, for a path that several objects share."),
 };
 
 export const unityCreateGameObject: ToolDef<typeof CreateGoShape, EditResult> = {
   name: "unity_create_gameobject",
   description:
-    "Creates a new GameObject (empty or a primitive) in the active scene, optionally parented, recorded as an Undo step. Gated by safetyMode (confirm/autopilot + allowSceneWrites).",
+    "Creates a new GameObject (empty or a primitive) in the active scene or the open prefab, optionally parented, recorded as an Undo step. Give it a name of its own to address it by path afterwards, or use the returned instanceId.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "scene",
@@ -89,6 +90,7 @@ export const unityCreateGameObject: ToolDef<typeof CreateGoShape, EditResult> = 
       name: args.name,
       primitive: args.primitive,
       parentPath: args.parentPath,
+      parentInstanceId: args.parentInstanceId,
     });
   },
 };
@@ -101,7 +103,7 @@ const DeleteGoShape = {
 export const unityDeleteGameObject: ToolDef<typeof DeleteGoShape, EditResult> = {
   name: "unity_delete_gameobject",
   description:
-    "Deletes a GameObject (and its children) from the active scene, recorded as an Undo step (Ctrl+Z restores it). Target by instanceId, hierarchy path, or current selection. Gated by safetyMode (confirm/autopilot + allowSceneWrites). Marks the scene dirty.",
+    "Deletes a GameObject (and its children) from the active scene, recorded as an Undo step (Ctrl+Z restores it). Target by instanceId, hierarchy path, or current selection. Marks the scene dirty.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "scene",
@@ -123,7 +125,7 @@ const RemoveComponentShape = {
 export const unityRemoveComponent: ToolDef<typeof RemoveComponentShape, EditResult> = {
   name: "unity_remove_component",
   description:
-    "Removes a component from a scene GameObject (Undo.DestroyObjectImmediate; Ctrl+Z restores it). Refuses to remove the Transform. Gated by safetyMode (confirm/autopilot + allowSceneWrites). Marks the scene dirty.",
+    "Removes a component from a scene GameObject (Undo.DestroyObjectImmediate; Ctrl+Z restores it). Refuses to remove the Transform. Marks the scene dirty.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "scene",
@@ -149,7 +151,7 @@ const DeleteAssetShape = {
 export const unityDeleteAsset: ToolDef<typeof DeleteAssetShape, EditResult> = {
   name: "unity_delete_asset",
   description:
-    "Deletes an asset file from the project. Defaults to moving it to the OS trash (recoverable); set permanent:true to remove it outright. Not Unity-Undoable — recover via the OS trash or git. Gated by safetyMode (confirm/autopilot + allowAssetWrites; asset target).",
+    "Deletes an asset file from the project. Defaults to moving it to the OS trash (recoverable); set permanent:true to remove it outright. Not Unity-Undoable — recover via the OS trash or git.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "asset",
@@ -170,7 +172,7 @@ const SaveSceneShape = {
 export const unitySaveScene: ToolDef<typeof SaveSceneShape, EditResult> = {
   name: "unity_save_scene",
   description:
-    "Saves an open scene to disk. Gated by safetyMode (confirm/autopilot + allowSceneWrites). When autoSnapshot is enabled the scene file is snapshotted to .unity-vibe/snapshots before saving.",
+    "Saves an open scene to disk. When autoSnapshot is enabled the scene file is snapshotted to .unity-vibe/snapshots before saving.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "scene",
@@ -197,7 +199,7 @@ const AssignRefShape = {
 export const unityAssignReference: ToolDef<typeof AssignRefShape, EditResult> = {
   name: "unity_assign_reference",
   description:
-    "Wires an object-reference field on a component to a source object or asset (e.g. assign a Material, a ScriptableObject, or another scene object/component). Verifies type compatibility and reports a mismatch instead of silently dropping it. Undo-wrapped; gated by safetyMode (confirm/autopilot + allowSceneWrites).",
+    "Wires an object-reference field on a component to a source object or asset (e.g. assign a Material, a ScriptableObject, or another scene object/component). Verifies type compatibility and reports a mismatch instead of silently dropping it. Undoable.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "scene",
@@ -219,7 +221,7 @@ const WireButtonShape = {
 export const unityWireUiButton: ToolDef<typeof WireButtonShape, EditResult> = {
   name: "unity_wire_ui_button",
   description:
-    "Adds a persistent onClick listener to a UnityEngine.UI.Button, calling a public void method on a target component. UGUI is accessed reflectively so this compiles without the package; returns OBJECT_NOT_FOUND if no Button is present. Undo-wrapped; gated by safetyMode (confirm/autopilot + allowSceneWrites).",
+    "Adds a persistent onClick listener to a UnityEngine.UI.Button, calling a public void method on a target component. UGUI is accessed reflectively so this compiles without the package; returns OBJECT_NOT_FOUND if no Button is present. Undoable.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "scene",
@@ -233,13 +235,14 @@ const InstantiatePrefabShape = {
   prefabPath: z.string().optional().describe("Prefab asset path, e.g. 'Assets/Prefabs/Enemy.prefab'."),
   prefabGuid: z.string().optional().describe("Prefab by GUID (alternative to prefabPath)."),
   parentPath: z.string().optional().describe("Hierarchy path to parent the instance under."),
+  parentInstanceId: z.number().int().optional().describe("Parent by instanceId, for a path that several objects share."),
   name: z.string().optional().describe("Override the instance's name."),
 };
 
 export const unityInstantiatePrefab: ToolDef<typeof InstantiatePrefabShape, EditResult> = {
   name: "unity_instantiate_prefab",
   description:
-    "Instantiates a prefab into the active scene (PrefabUtility.InstantiatePrefab), optionally parented and renamed, as a linked prefab instance. Undo-wrapped; gated by safetyMode (confirm/autopilot + allowSceneWrites).",
+    "Instantiates a prefab into the active scene or the open prefab (PrefabUtility.InstantiatePrefab), optionally parented and renamed, as a linked prefab instance. Undoable. Give each instance a name of its own to address it by path afterwards, or use the returned instanceId.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "scene",
@@ -257,7 +260,7 @@ const CreateSoShape = {
 export const unityCreateScriptableObject: ToolDef<typeof CreateSoShape, EditResult> = {
   name: "unity_create_scriptable_object",
   description:
-    "Creates a ScriptableObject asset of the given type at a path under Assets/ (path made unique if needed). Gated by safetyMode (confirm/autopilot; asset target). Set its fields afterwards with unity_set_serialized_field / unity_assign_reference.",
+    "Creates a ScriptableObject asset of the given type at a path under Assets/ (path made unique if needed). Set its fields afterwards with unity_set_serialized_field / unity_assign_reference.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "asset",
@@ -278,7 +281,7 @@ const CreateMatShape = {
 export const unityCreateMaterial: ToolDef<typeof CreateMatShape, EditResult> = {
   name: "unity_create_material",
   description:
-    "Creates a Material asset at a path under Assets/, using the named shader (or a sensible pipeline default). Gated by safetyMode (confirm/autopilot; asset target).",
+    "Creates a Material asset at a path under Assets/, using the named shader (or a sensible pipeline default).",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "asset",
@@ -300,7 +303,7 @@ const CreateVariantShape = {
 export const unityCreatePrefabVariant: ToolDef<typeof CreateVariantShape, EditResult> = {
   name: "unity_create_prefab_variant",
   description:
-    "Creates a prefab variant of an existing prefab at a new path under Assets/. Gated by safetyMode (confirm/autopilot + allowPrefabWrites; prefab target).",
+    "Creates a prefab variant of an existing prefab at a new path under Assets/.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "prefab",
@@ -315,7 +318,7 @@ const ClearConsoleShape = {};
 export const unityClearConsole: ToolDef<typeof ClearConsoleShape, EditResult> = {
   name: "unity_clear_console",
   description:
-    "Clears the Unity Editor console and the bridge's captured log buffer — useful to reset before a fresh repro so unity_get_console_logs only shows new output. Gated by safetyMode (confirm/autopilot; console target).",
+    "Clears the Unity Editor console and the bridge's captured log buffer — useful to reset before a fresh repro so unity_get_console_logs only shows new output.",
   requires: ["unity_bridge"],
   write: true,
   writeTarget: "console",

@@ -4,6 +4,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ensureBrainCurrent } from "@uvibe/project-brain";
 import { readActions } from "@uvibe/safety";
 import { ToolContext } from "./registry.js";
+import { unityGetConsoleLogs } from "./tools/unityGetConsoleLogs.js";
+import { listHierarchy } from "./tools/unityGetSceneHierarchy.js";
 
 /**
  * MCP resources. Claude Code lets the user @-mention these (and the model can read them on demand),
@@ -27,9 +29,16 @@ async function readTextFile(ctx: ToolContext, rel: string, uri: string, mimeType
   }
 }
 
+const MAX_LOGGED_STRING = 300;
+
 export async function readActionLogResource(ctx: ToolContext, uri = "unity://action-log"): Promise<ResourceContents> {
   const entries = await readActions(ctx.projectPath, 50);
-  const text = entries.length ? entries.map((e) => JSON.stringify(e)).join("\n") : "(no actions logged yet)";
+  // The log keeps every argument, so one entry can hold a whole source file.
+  const clip = (_key: string, value: unknown) =>
+    typeof value === "string" && value.length > MAX_LOGGED_STRING
+      ? `${value.slice(0, MAX_LOGGED_STRING)}… (${value.length} chars)`
+      : value;
+  const text = entries.length ? entries.map((e) => JSON.stringify(e, clip)).join("\n") : "(no actions logged yet)";
   return { contents: [{ uri, mimeType: "application/x-ndjson", text }] };
 }
 
@@ -53,14 +62,14 @@ export async function readProjectBrainResource(
 }
 
 export async function readSceneHierarchyResource(ctx: ToolContext, uri = "unity://scene-hierarchy"): Promise<ResourceContents> {
-  const res = await ctx.bridge.call("scene.getHierarchy", { maxDepth: 32, includeComponents: true, maxNodes: 2000 });
-  const text = JSON.stringify(res.ok ? res.result : { error: res.error }, null, 2);
+  const res = await listHierarchy({}, ctx);
+  const text = JSON.stringify(res.ok ? res.data : { error: res.error });
   return { contents: [{ uri, mimeType: "application/json", text }] };
 }
 
 export async function readConsoleResource(ctx: ToolContext, uri = "unity://console"): Promise<ResourceContents> {
-  const res = await ctx.bridge.call("console.getLogs", { level: "all", limit: 100 });
-  const text = JSON.stringify(res.ok ? res.result : { error: res.error }, null, 2);
+  const res = await unityGetConsoleLogs.run({ limit: 100 }, ctx);
+  const text = JSON.stringify(res.ok ? res.data : { error: res.error });
   return { contents: [{ uri, mimeType: "application/json", text }] };
 }
 
@@ -86,13 +95,13 @@ export function registerResources(server: McpServer, ctx: ToolContext): void {
   server.registerResource(
     "scene-hierarchy",
     "unity://scene-hierarchy",
-    { title: "Active scene hierarchy", description: "Live GameObject tree of the active scene (capped).", mimeType: "application/json" },
+    { title: "Active scene hierarchy", description: "Live GameObjects of the active scene, one per line. '(+N)' counts children that are not listed.", mimeType: "application/json" },
     (uri) => readSceneHierarchyResource(ctx, uri.href)
   );
   server.registerResource(
     "console",
     "unity://console",
-    { title: "Unity console", description: "Live snapshot of the last 100 Unity console entries.", mimeType: "application/json" },
+    { title: "Unity console", description: "Live snapshot of the last 100 different Unity console entries.", mimeType: "application/json" },
     (uri) => readConsoleResource(ctx, uri.href)
   );
 }

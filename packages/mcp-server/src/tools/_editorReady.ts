@@ -1,5 +1,10 @@
-import { loadConfig } from "@uvibe/safety";
-import { ensureEditorRunning, type EnsureEditorResult } from "@uvibe/unity-cli";
+import { ProjectWriteLockError, loadConfig, withProjectWriteLock } from "@uvibe/safety";
+import {
+  ensureEditorRunning,
+  readEditorRunningState,
+  type EnsureEditorOptions,
+  type EnsureEditorResult,
+} from "@uvibe/unity-cli";
 import type { ToolContext } from "../registry.js";
 import { reportProgress } from "../interaction.js";
 
@@ -26,6 +31,21 @@ const NOT_ATTEMPTED: AutoLaunchAttempt = { attempted: false, ready: false };
 /** Default budget for an implicit launch. Long enough for a cold Editor, short of a first import. */
 const IMPLICIT_LAUNCH_TIMEOUT_MS = 180_000;
 
+/**
+ * `ensureEditorRunning`, holding the project whenever an Editor may have to be started: agents that
+ * orient at the same moment would otherwise each find none and start their own, and a launch during a
+ * player build would fight it for Unity's project lock. Waiting for a live Editor's bridge holds nothing.
+ */
+export async function ensureEditor(ctx: ToolContext, opts: EnsureEditorOptions): Promise<EnsureEditorResult> {
+  const ensure = () => ensureEditorRunning(ctx.projectPath, opts);
+  if ((await readEditorRunningState(ctx.projectPath)).editorProcessAlive) return ensure();
+  return withProjectWriteLock(ctx.projectPath, ensure, {
+    operation: "launching the Unity Editor",
+    signal: ctx.signal,
+    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+  });
+}
+
 export async function autoLaunchEditor(
   ctx: ToolContext,
   opts: { timeoutMs?: number; progressLabel?: string } = {}
@@ -36,12 +56,18 @@ export async function autoLaunchEditor(
 
   let step = 0;
   const label = opts.progressLabel ?? "unity";
-  const result = await ensureEditorRunning(ctx.projectPath, {
-    timeoutMs: opts.timeoutMs ?? IMPLICIT_LAUNCH_TIMEOUT_MS,
-    installMissingEditor: config.autoInstallEditor,
-    ...(config.unityCliPath ? { cliPath: config.unityCliPath } : {}),
-    onProgress: (message) => reportProgress(ctx, ++step, undefined, `${label}: ${message}`),
-  });
+  let result: EnsureEditorResult;
+  try {
+    result = await ensureEditor(ctx, {
+      timeoutMs: opts.timeoutMs ?? IMPLICIT_LAUNCH_TIMEOUT_MS,
+      installMissingEditor: config.autoInstallEditor,
+      ...(config.unityCliPath ? { cliPath: config.unityCliPath } : {}),
+      onProgress: (message) => reportProgress(ctx, ++step, undefined, `${label}: ${message}`),
+    });
+  } catch (error) {
+    if (!(error instanceof ProjectWriteLockError)) throw error;
+    return { attempted: true, ready: false, summary: `Did not start the Unity Editor: ${error.message}` };
+  }
 
   // "already_running" means the bridge was up all along — the caller's failure was something else
   // (a reload, a stall), so report nothing and let its own error stand.

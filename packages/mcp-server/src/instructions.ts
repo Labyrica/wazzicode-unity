@@ -8,19 +8,20 @@
  * the workflow rules only: the tool list is self-describing (name + description + schema are sent
  * separately) and project architecture lives behind unity_query_project_brain.
  */
-export const SERVER_INSTRUCTIONS = `Unity Vibe OS — the unity_* tools read and edit the user's OPEN Unity Editor live over a local bridge. Work from real state, never from guessing .unity/.prefab YAML. Tool descriptions are the reference; this is the workflow.
+export const SERVER_INSTRUCTIONS = `The unity_* tools read and edit the user's OPEN Unity Editor. Work from its live state, never from .unity/.prefab YAML.
 
-1. Start every task with unity_orient({task:"<the user's request>"}) — live Unity state, git, and task-relevant project-map matches in one call.
-2. Before writing C# against any Unity/package API, confirm it exists with unity_reflect (it reads THIS project's loaded assemblies). Trust it over memory.
-3. After ANY C# change run unity_verify (refresh → compile → console → tests → one verdict). Never say a change works until it passes.
-4. Author game code directly with the script tools — never hand C# back for the user to paste.
-5. Send a known multi-step edit as ONE unity_batch call, not many round trips.
-6. Captures are real images: unity_capture_game_view (still), unity_capture_frames (motion/timing). On macOS never call unity_capture_editor_window — it returns FEATURE_UNAVAILABLE.
-7. 3D models: with pyrite_* tools, pyrite_generate_asset out_dir=Assets/Models/Pyrite. A .glb needs com.unity.cloud.gltfast (unity_add_package; else formats obj); then unity_refresh_assets and place it.
+1. Start every task with unity_orient({task:"<the user's request>"}): live state, git and matching project-map entries in one call.
+2. Before writing C# against a Unity/package API, confirm it with unity_reflect (THIS project's loaded assemblies). Trust it over memory.
+3. After ANY C# change run unity_verify (refresh, compile, console, tests: one verdict). Never say a change works until it passes.
+4. Write game code yourself with the script tools; never hand C# back for the user to paste.
+5. Send a known multi-step edit as ONE unity_batch call.
+6. All agents share this ONE Editor. Only the lead agent edits scenes, verifies, plays or captures. Give sub-agents independent work only: research, or script files no other agent touches; then run unity_verify once.
+7. Captures are real images: unity_capture_game_view (still), unity_capture_frames (motion). On macOS never call unity_capture_editor_window.
+8. 3D models: with pyrite_* tools, pyrite_generate_asset out_dir=Assets/Models/Pyrite. A .glb needs com.unity.cloud.gltfast (unity_add_package; else formats obj); then unity_refresh_assets and place it.
 
-BRIDGE STATE: UNITY_RELOADING = domain reload; auto-retried, just proceed. UNITY_NOT_CONNECTED = no Editor for this project; unity_orient starts one — else call unity_launch_editor, and ask the user only if it says it cannot. UNITY_EDITOR_STALLED = Unity frozen while unfocused; retrying is USELESS — ask the user to focus Unity or enable Window ▸ Unity Vibe OS ▸ Keep Unity awake. Never retry a stalled or timed-out call more than twice.
+ERRORS: UNITY_RELOADING is retried for you. PROJECT_BUSY = another agent's operation still runs; retry later. UNITY_NOT_CONNECTED = no Editor: unity_orient starts one, else unity_launch_editor; ask the user only if that cannot. UNITY_EDITOR_STALLED = Unity frozen while unfocused; retrying is USELESS: ask the user to focus Unity or enable Window ▸ Unity Vibe OS ▸ Keep Unity awake. Never retry a timed-out call more than twice.
 
-Architecture / ownership / "what handles this?" → unity_query_project_brain (or the unity://project-brain resource). unity_manage_tools trims unused tool groups.`;
+"What handles this?" → unity_query_project_brain. unity_manage_tools trims unused tool groups.`;
 
 /** Claude Code truncates the instructions field at 2KB; static text + primer must fit inside it. */
 export const INSTRUCTIONS_BUDGET_BYTES = 2000;

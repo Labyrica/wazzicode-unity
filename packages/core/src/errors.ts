@@ -28,7 +28,8 @@ export type ErrorCode =
   | "GIT_NOT_AVAILABLE"
   | "UNITY_CLI_UNAVAILABLE"
   | "UNITY_CLI_FAILED"
-  | "EDITOR_HOLDS_PROJECT";
+  | "EDITOR_HOLDS_PROJECT"
+  | "PROJECT_BUSY";
 
 export interface ErrorDetail {
   code: ErrorCode;
@@ -83,8 +84,8 @@ const ERROR_META: Record<ErrorCode, ErrorMeta> = {
   UNSAVED_CHANGES: {
     recoverable: true,
     suggestedAction:
-      "Save the open scene(s) first (unity_save_scene), or re-call with discardUnsavedChanges:true to abandon them. The details list which scenes are dirty.",
-    defaultMessage: "There are unsaved scene changes that this operation would discard.",
+      "Save the open scene(s) first (unity_save_scene). unity_open_scene can also abandon them with discardUnsavedChanges:true. The details list which scenes are dirty.",
+    defaultMessage: "There are unsaved scene changes.",
   },
   MENU_ITEM_NOT_ALLOWED: {
     recoverable: true,
@@ -122,7 +123,7 @@ const ERROR_META: Record<ErrorCode, ErrorMeta> = {
   SAFETY_MODE_BLOCKED: {
     recoverable: true,
     suggestedAction:
-      "Update `.unity-vibe/config.json` to a less restrictive safety mode (suggest/confirm/autopilot) before retrying.",
+      "Adjust `.unity-vibe/config.json` only if the project owner intends to allow this write.",
     defaultMessage: "Operation blocked by safety mode.",
   },
   WRITE_REQUIRES_SNAPSHOT: {
@@ -189,6 +190,12 @@ const ERROR_META: Record<ErrorCode, ErrorMeta> = {
     suggestedAction:
       "Unity only lets one process open a project at a time, and batch-mode work needs the project to itself. Either use the in-Editor equivalent (unity_run_tests instead of a headless run), or ask the user to quit the Unity Editor first.",
     defaultMessage: "A Unity Editor currently holds this project, so batch-mode work cannot start.",
+  },
+  PROJECT_BUSY: {
+    recoverable: true,
+    suggestedAction:
+      "Another agent or session is changing this project or running it in the Editor; `details.holder` names the operation. Wait for it to finish, then retry. Read-only tools keep working meanwhile.",
+    defaultMessage: "Another operation holds this project.",
   },
 };
 

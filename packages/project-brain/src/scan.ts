@@ -100,7 +100,7 @@ export async function scanProject(projectPath: string, opts: ProjectScanOptions 
     rootPresence.set(root, present);
     if (!present) continue;
     scannedRoots.push(root);
-    await discoverFiles(abs, root, projectPath, discovered, errors);
+    for (const file of await discoverFiles(abs, root, projectPath, errors)) discovered.push(file);
   }
 
   rootPresence.set("ProjectSettings", await exists(path.join(projectPath, "ProjectSettings")));
@@ -123,6 +123,7 @@ export async function scanProject(projectPath: string, opts: ProjectScanOptions 
   const firstPartySelected = selected.filter((entry) => entry.root === "Assets");
   const packageSelected = selected.filter((entry) => entry.root === "Packages");
   await digestContentInputs(projectPath, discovered, selectedPaths, errors);
+  errors.sort((a, b) => a.path.localeCompare(b.path));
 
   const scan: ProjectScan = {
     scenes: [],
@@ -174,29 +175,27 @@ async function discoverFiles(
   absDir: string,
   root: "Assets" | "Packages",
   projectRoot: string,
-  out: DiscoveredFile[],
   errors: ProjectScanError[],
-): Promise<void> {
+): Promise<DiscoveredFile[]> {
   let entries: import("node:fs").Dirent[];
   try {
     entries = await fs.readdir(absDir, { withFileTypes: true });
   } catch (error) {
     errors.push({ path: relativePath(projectRoot, absDir), message: errorMessage(error) });
-    return;
+    return [];
   }
   entries.sort((a, b) => a.name.localeCompare(b.name));
-  for (const entry of entries) {
+  const found = await Promise.all(entries.map(async (entry): Promise<DiscoveredFile[]> => {
     const abs = path.join(absDir, entry.name);
     if (entry.isDirectory()) {
-      if (SKIP_DIR_NAMES.has(entry.name) || entry.name.endsWith("~")) continue;
-      await discoverFiles(abs, root, projectRoot, out, errors);
-      continue;
+      if (SKIP_DIR_NAMES.has(entry.name) || entry.name.endsWith("~")) return [];
+      return discoverFiles(abs, root, projectRoot, errors);
     }
-    if (!entry.isFile() || entry.name.toLowerCase().endsWith(".meta")) continue;
-    const rel = relativePath(projectRoot, abs);
-    const described = await describeFile(projectRoot, rel, root, errors);
-    if (described) out.push(described);
-  }
+    if (!entry.isFile() || entry.name.toLowerCase().endsWith(".meta")) return [];
+    const described = await describeFile(projectRoot, relativePath(projectRoot, abs), root, errors);
+    return described ? [described] : [];
+  }));
+  return found.flat();
 }
 
 async function describeFile(
@@ -276,7 +275,8 @@ function sourceFingerprint(
   rootPresence: Map<string, boolean>,
 ): string {
   const hash = createHash("sha256");
-  hash.update("format:content-v1\n");
+  // Raise this when the map says more about the same files, so that existing maps are rebuilt once.
+  hash.update("format:content-v2\n");
   hash.update(`cap:${cap}\n`);
   for (const root of ["Assets", "Packages", "ProjectSettings"]) {
     hash.update(`root:${root}\u0000${rootPresence.get(root) === true}\n`);
@@ -286,7 +286,7 @@ function sourceFingerprint(
     if (file.contentDigest) hash.update(`\u0000sha256:${file.contentDigest}`);
     hash.update("\n");
   }
-  for (const error of errors.slice().sort((a, b) => a.path.localeCompare(b.path))) {
+  for (const error of errors) {
     hash.update(`error:${error.path}\u0000${error.message}\n`);
   }
   return hash.digest("hex");

@@ -14,7 +14,7 @@ const SimulateInputShape = {
   control: z
     .string()
     .describe(
-      "Input control path, e.g. '<Keyboard>/space', '<Mouse>/leftButton', '<Gamepad>/buttonSouth', or a leftStick axis '<Gamepad>/leftStick/x'. A bare key name like 'space' is treated as '<Keyboard>/space'."
+      "Input control path, e.g. '<Keyboard>/space', '<Mouse>/leftButton', '<Gamepad>/buttonSouth', or a leftStick axis '<Gamepad>/leftStick/x'. A bare key name like 'space' is treated as '<Keyboard>/space'. To click UI, first set '<Mouse>/position/x' and '<Mouse>/position/y' (pixels from the bottom left) with action 'down'."
     ),
   action: z
     .enum(["press", "down", "up"])
@@ -29,7 +29,7 @@ const SimulateInputShape = {
 export const unitySimulateInput: ToolDef<typeof SimulateInputShape, unknown> = {
   name: "unity_simulate_input",
   description:
-    "Simulates an input event in play mode (key/button press, mouse click, or axis value) by queueing it on the Input System's virtual devices, so Claude can fire the gun, navigate menus and confirm gameplay flow. Requires play mode (unity_enter_play_mode first). Reports FEATURE_UNAVAILABLE if the Input System package isn't present.",
+    "Simulates an input event in play mode (key/button press, mouse click, or axis value) by queueing it on the Input System's virtual devices, so Claude can fire the gun, navigate menus and confirm gameplay flow. Requires play mode (unity_enter_play_mode first), works while Unity is in the background, and returns once the game has processed the input. Reports FEATURE_UNAVAILABLE if the Input System package isn't present.",
   requires: ["unity_bridge"],
   inputShape: SimulateInputShape,
   async run(args, ctx) {

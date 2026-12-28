@@ -20,7 +20,7 @@ export const UNITY_PROMPTS: UnityPrompt[] = [
     name: "orient",
     config: { title: "Orient in the Unity project", description: "Summarize the current Unity project state in one pass." },
     build: () =>
-      "Call `unity_orient` and give me a concise status of the Unity project: open scenes and which is active, the current selection, compile status (with any errors), recent warnings/errors, git status, and how stale the project brain is. Flag anything that looks broken.",
+      "Call `unity_orient` and give me a concise status of the Unity project: open scenes and which is active, the current selection, compile status (with any errors), recent warnings/errors, git status, and what the project map covers. Flag anything that looks broken.",
   },
   {
     name: "diagnose_scene",

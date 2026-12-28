@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import os from "node:os";
 import path from "node:path";
 import { promises as fsp } from "node:fs";
-import { allTools, buildContext, createMockBridgeClient, createHttpBridgeClient, ToolGroupController, defaultActiveGroups, groupOf, toolAnnotations, UNITY_PROMPTS, createServer, readSceneHierarchyResource, readConsoleResource, readActionLogResource, SERVER_INSTRUCTIONS, INSTRUCTIONS_BUDGET_BYTES, composeInstructions, selectReturnedFrames, hammingDistance } from "@uvibe/mcp-server";
+import { allTools, buildContext, createMockBridgeClient, createHttpBridgeClient, ToolGroupController, defaultActiveGroups, groupOf, toolAnnotations, UNITY_PROMPTS, createServer, readSceneHierarchyResource, readConsoleResource, readActionLogResource, SERVER_INSTRUCTIONS, INSTRUCTIONS_BUDGET_BYTES, composeInstructions, selectReturnedFrames } from "@uvibe/mcp-server";
 import type { BridgeMethod, BridgeResponse } from "@uvibe/core";
 import type { BridgeClient } from "@uvibe/mcp-server";
 import { isEditorWindowCaptureSupported, unityCaptureEditorWindow } from "../packages/mcp-server/src/tools/unityCaptureEditorWindow.js";
@@ -274,7 +274,7 @@ describe("mcp-server/resources", () => {
     const hier = await readSceneHierarchyResource(ctx);
     expect(hier.contents[0].uri).toBe("unity://scene-hierarchy");
     expect(hier.contents[0].mimeType).toBe("application/json");
-    expect(hier.contents[0].text).toContain("roots");
+    expect(JSON.parse(hier.contents[0].text).objects).toContain("/Gameplay/Player: PlayerController, Rigidbody");
 
     const console = await readConsoleResource(ctx);
     expect(console.contents[0].text).toContain("logs");
@@ -816,7 +816,7 @@ describe("unity_verify truthful verdicts", () => {
   });
 
   it("marks a truncated error probe incomplete", async () => {
-    const beforeTests: ConsoleEntry[] = Array.from({ length: 51 }, (_, index) => ({
+    const beforeTests: ConsoleEntry[] = Array.from({ length: 2_001 }, (_, index) => ({
       type: "Error" as const,
       message: `error ${index}`,
       timestamp: index + 1,
@@ -825,10 +825,12 @@ describe("unity_verify truthful verdicts", () => {
     const env = await tool.run({ runTests: false }, ctx);
     expect(env.ok).toBe(true);
     if (env.ok) {
-      const data = env.data as { pass: boolean; consoleReadable: boolean };
+      const data = env.data as { pass: boolean; consoleReadable: boolean; problems: ConsoleEntry[] };
       expect(data.pass).toBe(false);
       expect(data.consoleReadable).toBe(false);
       expect(env.warnings).toContain("console error scan was truncated.");
+      expect(data.problems).toHaveLength(100);
+      expect(env.warnings).toContain("Only the latest 100 different console errors are listed.");
     }
   });
 
@@ -866,7 +868,7 @@ describe("unity_verify truthful verdicts", () => {
     expect(env.ok).toBe(true);
     if (env.ok) {
       expect((env.data as { pass: boolean }).pass).toBe(false);
-      expect(env.warnings).toContain("No tests matched filter 'Missing.Tests'.");
+      expect(env.warnings.filter((warning) => warning.includes("No tests matched filter 'Missing.Tests'."))).toHaveLength(1);
     }
   });
 
@@ -1556,6 +1558,27 @@ describe("mcp-server/long-poll awaits + legacy fallback", () => {
     expect(calls).toEqual(["test.run", "test.await"]);
   });
 
+  it("unity_run_tests lets Unity finish compiling, so that it tests the new code", async () => {
+    const calls: string[] = [];
+    const bridge = fakeBridge(
+      {
+        "test.run": () => ({ runId: "r1", state: "running", mode: "EditMode" }),
+        "compile.await": () => ({ isCompiling: false, hasErrors: false, errorCount: 0, warningCount: 0, errors: [], settled: true }),
+        "test.await": () => ({ runId: "r1", state: "completed", total: 1, passed: 1, failed: 0, skipped: 0, results: [], settled: true }),
+      },
+      calls
+    );
+    const answer = bridge.call.bind(bridge);
+    bridge.call = async <T>(method: BridgeMethod, params?: Record<string, unknown>) => {
+      if (calls.length > 0) return answer<T>(method, params);
+      calls.push(method);
+      return { id: "t", ok: false, result: null, error: { code: "UNITY_COMPILING", message: "compiling" }, meta: {} };
+    };
+    const tool = allTools.find((t) => t.name === "unity_run_tests")!;
+    expect((await tool.run({}, ctxWith(bridge))).ok).toBe(true);
+    expect(calls).toEqual(["test.run", "compile.await", "test.run", "test.await"]);
+  });
+
   it("unity_run_tests rejects an empty runId before requesting status", async () => {
     const calls: string[] = [];
     const bridge = fakeBridge(
@@ -1752,8 +1775,8 @@ describe("mcp-server/unity_capture_frames", () => {
     return { bridge, projectPath, configMockMode: false };
   }
 
-  /** Bridge double returning a finished capture session with the given per-frame hashes. */
-  function captureBridge(hashes: string[], overrides: Record<string, unknown> = {}): BridgeClient {
+  /** Bridge double returning a finished capture session; each entry says whether that frame differs. */
+  function captureBridge(changes: boolean[], overrides: Record<string, unknown> = {}): BridgeClient {
     return {
       source: "unity_bridge",
       async call<T>(): Promise<BridgeResponse<T>> {
@@ -1768,10 +1791,10 @@ describe("mcp-server/unity_capture_frames", () => {
             mimeType: "image/jpeg",
             droppedFrames: 0,
             avgIntervalMs: 250,
-            frames: hashes.map((hash, i) => ({
+            frames: changes.map((changed, i) => ({
               index: i + 1,
               tMs: i * 250,
-              hash,
+              changed,
               imageBase64: Buffer.from(`frame-${i}`).toString("base64"),
             })),
             ...overrides,
@@ -1818,7 +1841,7 @@ describe("mcp-server/unity_capture_frames", () => {
   it("returnImages:'changed' keeps every distinct frame and collapses identical ones", async () => {
     const moving = await tool().run(
       { returnImages: "changed", save: false },
-      frameCtx(captureBridge(["0000000000000000", "ffffffffffffffff", "0f0f0f0f0f0f0f0f"]))
+      frameCtx(captureBridge([true, true, true]))
     );
     expect(moving.ok).toBe(true);
     if (moving.ok) {
@@ -1828,7 +1851,7 @@ describe("mcp-server/unity_capture_frames", () => {
 
     const still = await tool().run(
       { returnImages: "changed", save: false },
-      frameCtx(captureBridge(["abcdefabcdefabcd", "abcdefabcdefabcd", "abcdefabcdefabcd"]))
+      frameCtx(captureBridge([true, false, false]))
     );
     expect(still.ok).toBe(true);
     if (still.ok) {
@@ -1840,24 +1863,23 @@ describe("mcp-server/unity_capture_frames", () => {
     }
   });
 
-  it("compares each frame against the last RETURNED one so slow drift is not lost", () => {
-    // Frame 1 drifts only 2 bits — below the threshold — but frame 2 is 6 bits from the
-    // baseline, so it is returned and becomes the new reference for frame 3.
-    const drift = ["0000000000000000", "0000000000000003", "000000000000003f", "0000000000000fff"];
-    const frames = drift.map((hash) => ({ hash, imageBase64: "x" }));
-    expect([...selectReturnedFrames(frames, "changed")].sort()).toEqual([0, 2, 3]);
-    expect(hammingDistance(drift[0], drift[1])).toBe(2);
-    expect(hammingDistance(drift[0], drift[2])).toBe(6);
-    expect(hammingDistance(drift[2], drift[3])).toBe(6);
-    // Unusable hashes count as fully different rather than silently deduping.
-    expect(hammingDistance("", "abcd")).toBe(Number.MAX_SAFE_INTEGER);
+  it("returns the first usable frame and every frame that differs", () => {
+    const frames = [
+      { changed: true, imageBase64: "" },
+      { changed: false, imageBase64: "x" },
+      { changed: false, imageBase64: "x" },
+      { changed: true, imageBase64: "x" },
+    ];
+    expect([...selectReturnedFrames(frames, "changed")]).toEqual([1, 3]);
+    expect([...selectReturnedFrames(frames, "all")]).toEqual([1, 2, 3]);
+    expect([...selectReturnedFrames(frames, "none")]).toEqual([]);
   });
 
   it("saves every captured frame and reports the paths", async () => {
     const dir = path.join(scratch, `save-${Date.now()}`);
     const env = await tool().run(
       { returnImages: "none", save: true },
-      frameCtx(captureBridge(["1111111111111111", "2222222222222222"]), dir)
+      frameCtx(captureBridge([true, true]), dir)
     );
     expect(env.ok).toBe(true);
     if (!env.ok) return;
@@ -1874,7 +1896,7 @@ describe("mcp-server/unity_capture_frames", () => {
 
   it("reports capture progress only when the client asked for it", async () => {
     const updates: string[] = [];
-    const bridge = captureBridge(["1111111111111111", "2222222222222222"]);
+    const bridge = captureBridge([true, true]);
     const withToken = await tool().run(
       { save: false },
       { ...frameCtx(bridge), onProgress: (u) => updates.push(u.message) }
@@ -1891,7 +1913,7 @@ describe("mcp-server/unity_capture_frames", () => {
   it("surfaces an edit-mode capture as a warning rather than a failure", async () => {
     const env = await tool().run(
       { save: false },
-      frameCtx(captureBridge(["1111111111111111", "1111111111111111"], { playMode: false }))
+      frameCtx(captureBridge([true, false], { playMode: false }))
     );
     expect(env.ok).toBe(true);
     if (env.ok) {
@@ -1902,22 +1924,29 @@ describe("mcp-server/unity_capture_frames", () => {
 
   it("mock bridge synthesizes moving frames by default and identical ones on request", async () => {
     const bridge = createMockBridgeClient();
-    const moving = await bridge.call<{ frames: Array<{ hash: string }> }>("capture.frames", { frames: 4 });
-    const still = await bridge.call<{ frames: Array<{ hash: string }> }>("capture.frames", {
+    const moving = await bridge.call<{ frames: Array<{ changed: boolean }> }>("capture.frames", { frames: 4 });
+    const still = await bridge.call<{ frames: Array<{ changed: boolean }> }>("capture.frames", {
       frames: 4,
       staticScene: true,
     });
     expect(moving.ok && still.ok).toBe(true);
     if (!moving.ok || !still.ok) return;
-    expect(new Set(moving.result.frames.map((f) => f.hash)).size).toBe(4);
-    expect(new Set(still.result.frames.map((f) => f.hash)).size).toBe(1);
-    // Distinct mock frames must clear the dedup threshold, or "changed" would collapse them.
-    expect(hammingDistance(moving.result.frames[0].hash, moving.result.frames[1].hash)).toBeGreaterThan(4);
+    expect(moving.result.frames.map((f) => f.changed)).toEqual([true, true, true, true]);
+    expect(still.result.frames.map((f) => f.changed)).toEqual([true, false, false, false]);
   });
 
   it("fails loudly when the session returns no frames", async () => {
     const env = await tool().run({ save: false }, frameCtx(captureBridge([])));
     expect(env.ok).toBe(false);
     if (!env.ok) expect(env.error.code).toBe("MALFORMED_BRIDGE_RESPONSE");
+  });
+
+  it("says why there is no picture when Unity rendered no Game view", async () => {
+    const env = await tool().run({ save: false }, frameCtx(captureBridge([], { droppedFrames: 8 })));
+    expect(env.ok).toBe(false);
+    if (!env.ok) {
+      expect(env.error.code).toBe("FEATURE_UNAVAILABLE");
+      expect(env.error.message).toContain("visible tab");
+    }
   });
 });

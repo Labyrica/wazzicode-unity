@@ -107,6 +107,7 @@ export const SceneHierarchySchema = z.object({
   scene: z.string(),
   roots: z.array(SceneHierarchyNodeSchema),
   totalObjects: z.number().int().optional(),
+  truncated: z.boolean().optional(),
 });
 export type SceneHierarchy = z.infer<typeof SceneHierarchySchema>;
 
@@ -115,6 +116,9 @@ export const ConsoleLogSchema = z.object({
   message: z.string(),
   stackTrace: z.string().optional(),
   timestamp: z.number(),
+  /** Set where the MCP server joined identical entries: how many there were, and when the last one came. */
+  count: z.number().int().optional(),
+  lastTimestamp: z.number().optional(),
 });
 export type ConsoleLog = z.infer<typeof ConsoleLogSchema>;
 
@@ -176,6 +180,8 @@ export type SelectionInspectResult = z.infer<typeof SelectionInspectResultSchema
 export const OpenScenesResultSchema = z.object({
   scenes: z.array(SceneSummarySchema),
   activeScene: z.string().optional(),
+  /** The prefab open in prefab mode. Hierarchy paths mean its objects first. */
+  openPrefab: z.string().optional(),
 });
 export type OpenScenesResult = z.infer<typeof OpenScenesResultSchema>;
 
@@ -211,8 +217,8 @@ export const CapturedFrameSchema = z.object({
   index: z.number().int().positive(),
   /** Milliseconds since the first frame of the sequence. */
   tMs: z.number().nonnegative(),
-  /** 64-bit average hash as 16 hex chars, computed in Unity from the downscaled pixels. */
-  hash: z.string(),
+  /** Whether it visibly differs from the last frame that did. True for the first one. */
+  changed: z.boolean(),
   /** base64-encoded image bytes. Omitted for frames the tool chose not to return. */
   imageBase64: z.string().optional(),
   /** Absolute path this frame was written to under .unity-vibe/screenshots/. */
@@ -448,6 +454,8 @@ export const EditResultSchema = z.object({
   target: z.string().optional(),
   /** Path of the GameObject/asset created, when applicable. */
   createdPath: z.string().optional(),
+  /** The created GameObject, for when others share its path. */
+  instanceId: z.number().int().optional(),
   /** Scene marked dirty by this edit (caller may want to save). */
   sceneDirtied: z.string().optional(),
   /** Whether a Unity Undo entry was recorded (so the user can Ctrl+Z). */

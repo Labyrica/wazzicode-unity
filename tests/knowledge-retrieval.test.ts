@@ -1,7 +1,8 @@
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { allTools, buildContext } from "@uvibe/mcp-server";
 import { generateBrain, queryBrain } from "@uvibe/project-brain";
 
 const FIXTURE = path.resolve("tests/fixtures/sample-unity-project");
@@ -192,6 +193,149 @@ describe("project knowledge retrieval", () => {
     });
   });
 });
+
+describe("questions about types and their users", () => {
+  let projectPath: string;
+
+  beforeAll(async () => {
+    projectPath = await fs.mkdtemp(path.join(os.tmpdir(), "uvibe-knowledge-relations-"));
+    const files: Record<string, string> = {
+      "ProjectSettings/ProjectVersion.txt": "m_EditorVersion: 6000.0.30f1\n",
+      "ProjectSettings/ProjectSettings.asset": "PlayerSettings:\n  productName: Courier\n",
+      "Assets/Actors/Enemy.cs": csharp("abstract class Enemy : MonoBehaviour, IDamageable", ["public virtual void Attack() {}"], "Game.Actors"),
+      "Assets/Actors/Drone.cs": csharp("class Drone : Enemy", ["enum State { Idle, Chasing }", "State state;"], "Game.Actors"),
+      "Assets/Actors/Boss/EliteDrone.cs": csharp("class EliteDrone : Drone", ["public Loot loot;"], "Game.Actors"),
+      "Assets/Actors/IDamageable.cs": "public interface IDamageable { void Damage(int amount); }\n",
+      "Assets/Items/Loot.cs": csharp("partial class Loot : ScriptableObject", ["public int value;"]),
+      "Assets/Items/Loot.Rolls.cs": csharp("partial class Loot", ["public int Roll() => value;"]),
+      "Assets/Items/Chest.cs": csharp("class Chest : MonoBehaviour", ["enum State { Closed, Open }", "State state;", "public Loot loot;"]),
+      "Assets/Core/SaveManager.cs": csharp("class SaveManager", ["public void SaveGame(int slot) {}", "public bool LoadGame(int slot) => true;"]),
+      "Assets/Player/PlayerController.cs": csharp("class PlayerController : MonoBehaviour", [
+        "[SerializeField] private float speed = 7.5f;",
+        "private SaveManager saves;",
+        "public void Jump()\n    {\n    }",
+        "private void Land() { saves.SaveGame(1); }",
+      ], "Game.Player"),
+      "Assets/Player/PlayerHud.cs": csharp("class PlayerHud : MonoBehaviour", ["public PlayerController player;"], "Game.Player"),
+      ...Object.fromEntries(Array.from({ length: 30 }, (_, index) =>
+        [`Assets/Shops/Shop${index}.cs`, csharp(`class Shop${index}`, ["public PlayerWallet wallet;"])])),
+      "Assets/Shops/PlayerWallet.cs": csharp("class PlayerWallet", ["public int coins;"]),
+      "Assets/Ui/HotbarPanel.cs": csharp("class HotbarPanel", ["public int slot;"]),
+    };
+    for (const [file, contents] of Object.entries(files)) await writeProjectFile(projectPath, file, contents);
+    await generateBrain({ projectPath });
+  });
+
+  afterAll(async () => {
+    await fs.rm(projectPath, { recursive: true, force: true });
+  });
+
+  const ask = async (query: string): Promise<any> => {
+    const tool = allTools.find((candidate) => candidate.name === "unity_query_project_brain")!;
+    const env = await tool.run({ query } as never, buildContext({ mock: true, projectPath }));
+    if (!env.ok) throw new Error(env.error.message);
+    return env.data;
+  };
+  const names = async (query: string) => {
+    const { matchedBy, matches } = await queryBrain(projectPath, { query });
+    return [matchedBy, ...matches.map(({ entity }) => entity.name)];
+  };
+
+  it("lists every subtype, direct ones first, however the question is put", async () => {
+    for (const question of [
+      "types derived from Enemy", "classes extending Enemy", "Which classes derive from Enemy?", "subclasses of Enemy",
+      "what extends the Enemy class", "scripts that inherit from Game.Actors.Enemy",
+    ]) {
+      expect(await names(question), question).toEqual(["relations", "Drone", "EliteDrone"]);
+    }
+    expect(await names("what implements IDamageable")).toEqual(["relations", "Enemy", "Drone", "EliteDrone"]);
+  });
+
+  it("lists every user of a type, also of a partial one", async () => {
+    for (const question of ["PlayerController dependents", "what uses PlayerController?", "Where is the PlayerController class used?"]) {
+      expect(await names(question), question).toEqual(["relations", "PlayerHud"]);
+    }
+    expect(await names("Loot dependents")).toEqual(["relations", "EliteDrone", "Chest"]);
+    expect(await names("who references Chest")).toEqual(["relations"]);
+
+    const { matches, omitted } = await ask("what uses PlayerWallet?");
+    expect(matches).toHaveLength(30);
+    expect(omitted).toBeUndefined();
+  });
+
+  it("searches the text, and says so, when the graph cannot tell", async () => {
+    // Nothing has the name.
+    expect((await names("types derived from Enemies")).slice(0, 2)).toEqual(["text", "Enemy"]);
+    expect((await names("Save dependents")).slice(0, 2)).toEqual(["text", "SaveManager"]);
+    // Two different types have it, so a mention of it is not linked to either.
+    expect((await names("State dependents")).slice(0, 3)).toEqual(["text", "State", "State"]);
+  });
+
+  it("leaves out what only shares a word with the question next to a good answer", async () => {
+    expect((await names("save manager slot"))[1]).toBe("SaveManager");
+    expect(await names("save manager slot")).not.toContain("HotbarPanel");
+    expect(await names("hotbar slot")).toContain("HotbarPanel");
+  });
+
+  it("shows what a class declares and who uses it, and repeats nothing", async () => {
+    const { matchedBy, matches } = await ask("PlayerController");
+    expect(matchedBy).toBe("text");
+    expect(matches[0]).toEqual({
+      score: expect.any(Number),
+      entity: {
+        kind: "type",
+        name: "PlayerController",
+        path: "Assets/Player/PlayerController.cs",
+        line: 3,
+        qualifiedName: "Game.Player.PlayerController",
+        extends: ["MonoBehaviour"],
+      },
+      facts: [
+        { key: "memberSignature", value: "private float speed", line: 5, evidence: "[SerializeField] private float speed = 7.5f;" },
+        { key: "memberSignature", value: "private SaveManager saves", line: 6 },
+        { key: "memberSignature", value: "public void Jump()", line: 7 },
+      ],
+      factCount: 4,
+      neighbors: [
+        { relation: "references", direction: "incoming", line: 5, entity: { kind: "type", name: "PlayerHud", path: "Assets/Player/PlayerHud.cs" } },
+        { relation: "references", direction: "outgoing", line: 6, entity: { kind: "type", name: "SaveManager", path: "Assets/Core/SaveManager.cs" } },
+      ],
+    });
+    // The class says everything its script would.
+    expect(matches.some((match: { entity: { kind: string } }) => match.entity.kind === "script")).toBe(false);
+  });
+
+  it("answers from the graph with one short row per entry", async () => {
+    expect(await ask("EliteDrone dependencies")).toEqual({
+      matchedBy: "relations",
+      matches: [
+        {
+          entity: { kind: "type", name: "Drone", path: "Assets/Actors/Drone.cs", line: 3, qualifiedName: "Game.Actors.Drone", extends: ["Enemy"] },
+          relation: "derives",
+          path: "Assets/Actors/Boss/EliteDrone.cs",
+          line: 3,
+        },
+        {
+          entity: { kind: "type", name: "Loot", path: "Assets/Items/Loot.cs", line: 1, extends: ["ScriptableObject"] },
+          relation: "references",
+          path: "Assets/Actors/Boss/EliteDrone.cs",
+          line: 5,
+        },
+      ],
+    });
+  });
+});
+
+function csharp(declaration: string, members: string[], namespace?: string): string {
+  return [
+    ...(namespace ? [`namespace ${namespace};`, ""] : []),
+    `public ${declaration}`,
+    "{",
+    ...members.map((member) => `    ${member}`),
+    "}",
+    "",
+  ].join("\n");
+}
 
 async function withFixture(run: (projectPath: string) => Promise<void>): Promise<void> {
   const projectPath = await fs.mkdtemp(path.join(os.tmpdir(), "uvibe-knowledge-retrieval-"));

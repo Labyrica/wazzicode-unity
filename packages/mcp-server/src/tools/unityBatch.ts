@@ -1,7 +1,10 @@
 import { z, ZodRawShape } from "zod";
-import { ToolDef } from "../registry.js";
+import { ToolEnvelope } from "@uvibe/core";
+import { needsProjectLock } from "../annotations.js";
+import { reportProgress, withRelayedProgress } from "../interaction.js";
+import { ToolContext, ToolDef } from "../registry.js";
 import { ok } from "./_helpers.js";
-import { executeTool } from "../execute.js";
+import { executeTool, holdingProject } from "../execute.js";
 
 /**
  * Apply an ordered list of tool operations in a single call. This collapses a known multi-step
@@ -9,6 +12,9 @@ import { executeTool } from "../execute.js";
  * round-trips into one, which is faster and more autonomous. Each operation still flows through
  * the same safety gate and action log as a direct call (writes are gated per-op by safetyMode),
  * so batching can never escalate permissions. Stops at the first failure unless stopOnError=false.
+ *
+ * A batch that changes anything holds the project for its whole run: the operations build on each
+ * other, so another agent's scene switch or edit must not land between two of them.
  */
 
 const InputShape = {
@@ -28,57 +34,72 @@ const InputShape = {
 export const unityBatch: ToolDef<typeof InputShape, unknown> = {
   name: "unity_batch",
   description:
-    "Runs an ordered list of Unity tool operations in a single call so a multi-step edit is one round trip instead of many. Each op is gated and logged exactly like a direct call (writes still require the right safetyMode). Returns per-op results; stops at the first failure unless stopOnError=false. Cannot nest unity_batch.",
+    "Runs an ordered list of Unity tool operations in a single call so a multi-step edit is one round trip instead of many. No other agent's change can land between its operations. Returns per-op results; stops at the first failure unless stopOnError=false. Cannot nest unity_batch.",
   requires: ["unity_bridge"],
   inputShape: InputShape,
   async run(args, ctx) {
     const operations = Array.isArray(args.operations) ? args.operations : [];
-    const stopOnError = args.stopOnError ?? true;
-    const registry = ctx.tools ?? [];
-    const results: Array<Record<string, unknown>> = [];
-    let allOk = true;
-
-    for (let i = 0; i < operations.length; i++) {
-      const op = operations[i];
-      const record = (entry: Record<string, unknown>) => results.push({ index: i, tool: op.tool, ...entry });
-
-      if (op.tool === "unity_batch") {
-        allOk = false;
-        record({ ok: false, error: { code: "INVALID_ARGUMENT", message: "unity_batch cannot be nested." } });
-        if (stopOnError) break;
-        continue;
-      }
-      const tool = registry.find((t) => t.name === op.tool);
-      if (!tool) {
-        allOk = false;
-        record({ ok: false, error: { code: "INVALID_ARGUMENT", message: `Unknown tool '${op.tool}'.` } });
-        if (stopOnError) break;
-        continue;
-      }
-
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = z.object(tool.inputShape as ZodRawShape).parse(op.args ?? {}) as Record<string, unknown>;
-      } catch (e: unknown) {
-        allOk = false;
-        record({ ok: false, error: { code: "INVALID_ARGUMENT", message: `Invalid args: ${e instanceof Error ? e.message : String(e)}` } });
-        if (stopOnError) break;
-        continue;
-      }
-
-      const env = await executeTool(tool, parsed, ctx);
-      if (env.ok) {
-        record({ ok: true, data: env.data });
-      } else {
-        allOk = false;
-        record({ ok: false, error: { code: env.error.code, message: env.error.message } });
-        if (stopOnError) break;
-      }
-    }
-
-    const summary = `${results.filter((r) => r.ok).length}/${operations.length} operation(s) succeeded`;
-    const data = { allOk, ranCount: results.length, total: operations.length, summary, results };
-    // Envelope is ok as long as the batch itself executed; per-op failures live in `results`.
-    return ok(data, { source: ctx.bridge.source, durationMs: 0 }, allOk ? [] : [summary]);
+    const locks = operations.some((op) => {
+      const tool = ctx.tools?.find((t) => t.name === op.tool);
+      return tool !== undefined && needsProjectLock(tool);
+    });
+    const run = () => runOperations(operations, args.stopOnError ?? true, ctx);
+    return locks && !ctx.configMockMode ? holdingProject(ctx, "unity_batch", run) : run();
   },
 };
+
+async function runOperations(
+  operations: Array<{ tool: string; args?: Record<string, unknown> }>,
+  stopOnError: boolean,
+  ctx: ToolContext
+): Promise<ToolEnvelope<unknown>> {
+  const registry = ctx.tools ?? [];
+  const results: Array<Record<string, unknown>> = [];
+  let allOk = true;
+  let step = 0;
+  const opCtx = withRelayedProgress(ctx, (message) => reportProgress(ctx, ++step, undefined, message));
+
+  for (let i = 0; i < operations.length; i++) {
+    ctx.signal?.throwIfAborted();
+    const op = operations[i];
+    const record = (entry: Record<string, unknown>) => results.push({ index: i, tool: op.tool, ...entry });
+
+    if (op.tool === "unity_batch") {
+      allOk = false;
+      record({ ok: false, error: { code: "INVALID_ARGUMENT", message: "unity_batch cannot be nested." } });
+      if (stopOnError) break;
+      continue;
+    }
+    const tool = registry.find((t) => t.name === op.tool);
+    if (!tool) {
+      allOk = false;
+      record({ ok: false, error: { code: "INVALID_ARGUMENT", message: `Unknown tool '${op.tool}'.` } });
+      if (stopOnError) break;
+      continue;
+    }
+
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = z.object(tool.inputShape as ZodRawShape).parse(op.args ?? {}) as Record<string, unknown>;
+    } catch (e: unknown) {
+      allOk = false;
+      record({ ok: false, error: { code: "INVALID_ARGUMENT", message: `Invalid args: ${e instanceof Error ? e.message : String(e)}` } });
+      if (stopOnError) break;
+      continue;
+    }
+
+    const env = await executeTool(tool, parsed, opCtx);
+    if (env.ok) {
+      record({ ok: true, data: env.data });
+    } else {
+      allOk = false;
+      record({ ok: false, error: { code: env.error.code, message: env.error.message } });
+      if (stopOnError) break;
+    }
+  }
+
+  const summary = `${results.filter((r) => r.ok).length}/${operations.length} operation(s) succeeded`;
+  const data = { allOk, ranCount: results.length, total: operations.length, summary, results };
+  // Envelope is ok as long as the batch itself executed; per-op failures live in `results`.
+  return ok(data, { source: ctx.bridge.source, durationMs: 0 }, allOk ? [] : [summary]);
+}
