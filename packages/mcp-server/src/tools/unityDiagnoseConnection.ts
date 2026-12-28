@@ -1,4 +1,3 @@
-import path from "node:path";
 import { z } from "zod";
 import {
   BRIDGE_DISCOVERY_REL,
@@ -143,7 +142,7 @@ export const unityDiagnoseConnection: ToolDef<typeof InputShape, ConnectionDiagn
     }
 
     if (!discovery) {
-      findings.push(`No ${BRIDGE_DISCOVERY_REL} discovery file exists.`);
+      findings.push(`No Unity Editor has announced itself for this project in ${BRIDGE_DISCOVERY_REL}.`);
     } else if (
       discovery.protocolVersion &&
       discovery.protocolVersion !== PROTOCOL_VERSION
@@ -153,14 +152,7 @@ export const unityDiagnoseConnection: ToolDef<typeof InputShape, ConnectionDiagn
       );
     }
 
-    if (
-      health?.projectPath &&
-      !samePath(health.projectPath, ctx.projectPath)
-    ) {
-      findings.push(
-        `The responding Unity Editor has '${health.projectPath}' open, not '${ctx.projectPath}'.`
-      );
-    }
+    if (!rpc.ok && rpc.error.code === "PROJECT_IDENTITY_MISMATCH") findings.push(rpc.error.message);
 
     const stalled =
       typeof health?.editorTickAgeMs === "number" &&
@@ -178,7 +170,7 @@ export const unityDiagnoseConnection: ToolDef<typeof InputShape, ConnectionDiagn
       findings.push("Keep Unity awake (background) is disabled.");
     }
 
-    const state = diagnoseState(ctx.projectPath, discovery, health, rpc, stalled);
+    const state = diagnoseState(discovery, health, rpc, stalled);
     let nextAction = actionFor(state, unityPackage, health);
 
     // The most common cause of a persistent not_connected is machine-side, not bridge-side: the
@@ -221,18 +213,11 @@ export const unityDiagnoseConnection: ToolDef<typeof InputShape, ConnectionDiagn
 };
 
 function diagnoseState(
-  projectPath: string,
   discovery: BridgeDiscovery | null,
   health: BridgeHealth | null,
   rpc: BridgeResponse,
   stalled: boolean
 ): ConnectionState {
-  if (
-    health?.projectPath &&
-    !samePath(health.projectPath, projectPath)
-  ) {
-    return "identity_mismatch";
-  }
   if (!rpc.ok && rpc.error.code === "PROJECT_IDENTITY_MISMATCH") {
     return "identity_mismatch";
   }
@@ -291,10 +276,4 @@ function toPackageInfo(status: EditorPackageStatus): PackageInfo {
     ...(status.installMode === "embedded" && status.current === false && !status.needsUpdate ? { newerThanServer: true } : {}),
     ...(status.installMode !== undefined ? { installMode: status.installMode } : {}),
   };
-}
-
-function samePath(a: string, b: string): boolean {
-  const normalize = (value: string) =>
-    path.resolve(value).replace(/[\\/]+$/, "").toLowerCase();
-  return normalize(a) === normalize(b);
 }

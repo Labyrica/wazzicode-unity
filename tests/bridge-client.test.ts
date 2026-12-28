@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -32,7 +32,46 @@ function writeDiscovery(project: string, port: number, pid: number): void {
   );
 }
 
+const editors: http.Server[] = [];
+/** A Unity Editor that has `open` open. `commands` are the calls that reached it. */
+async function fakeEditor(open: string): Promise<{ port: number; commands: string[] }> {
+  const commands: string[] = [];
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    if (req.url === "/health") {
+      res.end(JSON.stringify({ status: "ok", projectPath: open }));
+      return;
+    }
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      const { id, method } = JSON.parse(body) as { id: string; method: string };
+      commands.push(method);
+      res.end(
+        JSON.stringify({
+          id,
+          ok: true,
+          result: { from: open },
+          error: null,
+          meta: { unityVersion: "6000.0.1f1", projectPath: open, durationMs: 1 },
+        })
+      );
+    });
+  });
+  editors.push(server);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { port: (server.address() as { port: number }).port, commands };
+}
+
+async function exitedPid(): Promise<number> {
+  const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+  await once(child, "exit");
+  return child.pid!;
+}
+
 afterAll(() => {
+  for (const server of editors) server.closeAllConnections();
+  for (const server of editors) server.close();
   for (const dir of tmpDirs) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -73,13 +112,9 @@ describe("bridge-client", () => {
   });
 
   it("does not classify a socket failure as reload when the discovered Unity PID exited", async () => {
-    const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
-    const pid = child.pid;
-    expect(pid).toBeTypeOf("number");
-    await once(child, "exit");
-
+    const pid = await exitedPid();
     const project = tmpProject();
-    writeDiscovery(project, 39998, pid!);
+    writeDiscovery(project, 39998, pid);
     const client = createHttpBridgeClient({ projectPath: project, timeoutMs: 500 });
     const res = await bridgeCall(client, "system.health");
 
@@ -141,7 +176,11 @@ describe("bridge-client", () => {
   it("retries a play-mode await when domain reload cuts off an empty response", async () => {
     const project = tmpProject();
     let calls = 0;
-    const server = http.createServer((_req, res) => {
+    const server = http.createServer((req, res) => {
+      if (req.url === "/health") {
+        res.end(JSON.stringify({ status: "ok", projectPath: project }));
+        return;
+      }
       calls += 1;
       if (calls === 1) {
         res.writeHead(200, { "content-type": "application/json" });
@@ -171,11 +210,11 @@ describe("bridge-client", () => {
     }
   });
 
-  it("keeps an empty response malformed for calls that are unsafe to retry", async () => {
+  it("repeats a call that lost its answer in a reload only if it does not write", async () => {
     const project = tmpProject();
-    const server = http.createServer((_req, res) => {
+    const server = http.createServer((req, res) => {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end();
+      res.end(req.url === "/health" ? JSON.stringify({ status: "ok", projectPath: project }) : undefined);
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const port = (server.address() as { port: number }).port;
@@ -183,12 +222,75 @@ describe("bridge-client", () => {
 
     try {
       const client = createHttpBridgeClient({ projectPath: project, timeoutMs: 1000 });
-      const res = await client.call("scene.getHierarchy");
-      expect(res.ok).toBe(false);
-      if (!res.ok) expect(res.error.code).toBe("MALFORMED_BRIDGE_RESPONSE");
+      const write = await client.call("edit.saveScene");
+      if (!write.ok) expect(write.error.code).toBe("MALFORMED_BRIDGE_RESPONSE");
+      expect(write.ok).toBe(false);
+      const read = await client.call("scene.getHierarchy");
+      if (!read.ok) expect(read.error.code).toBe("UNITY_RELOADING");
+      expect(read.ok).toBe(false);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it("repeats a call that Unity's listener refused because it stops for a reload", async () => {
+    const project = tmpProject();
+    let refused = 0;
+    const server = http.createServer((req, res) => {
+      if (req.url === "/health") {
+        res.end(JSON.stringify({ status: "ok", projectPath: project }));
+        return;
+      }
+      if (refused++ === 0) {
+        res.writeHead(400, { "content-type": "text/html" });
+        res.end("<h1>Bad Request (Invalid host)</h1>");
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          id: "saved",
+          ok: true,
+          result: {},
+          error: null,
+          meta: { unityVersion: "6000.0.1f1", projectPath: project, durationMs: 1 },
+        })
+      );
+    });
+    editors.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    writeDiscovery(project, (server.address() as { port: number }).port, process.pid);
+
+    const env = await bridgeCall(createHttpBridgeClient({ projectPath: project }), "edit.saveScene");
+    expect(env.ok).toBe(true);
+    expect(refused).toBe(2);
+  });
+
+  it("returns when Unity goes away in the middle of an answer", async () => {
+    const project = tmpProject();
+    let cutHealth = false;
+    const server = http.createServer((req, res) => {
+      if (req.url === "/health" && !cutHealth) {
+        res.end(JSON.stringify({ status: "ok", projectPath: project }));
+        return;
+      }
+      res.writeHead(200, { "content-length": 500 });
+      res.write('{"id":', () => res.destroy());
+    });
+    editors.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    writeDiscovery(project, (server.address() as { port: number }).port, process.pid);
+    const client = createHttpBridgeClient({ projectPath: project });
+    const codeOf = async (method: BridgeMethod) => {
+      const res = await client.call(method);
+      return res.ok ? "ok" : res.error.code;
+    };
+
+    // The save has been done, so it must not look like a call that is worth repeating.
+    expect(await codeOf("edit.saveScene")).toBe("MALFORMED_BRIDGE_RESPONSE");
+    expect(await codeOf("playmode.await")).toBe("UNITY_RELOADING");
+    cutHealth = true;
+    expect(await codeOf("edit.saveScene")).toBe("UNITY_RELOADING");
+    expect(await client.health!()).toBeNull();
   });
 
   it("rejects a parseable but schema-invalid 2xx bridge response", async () => {
@@ -395,6 +497,127 @@ describe("bridge-client", () => {
 
     const dead = createHttpBridgeClient({ port: 1 });
     expect(await dead.health!()).toBeNull();
+  });
+
+  describe("while Unity has another project open", () => {
+    it("asks nobody when no Editor announced itself for this project", async () => {
+      const requests = vi.spyOn(http, "request");
+      try {
+        const client = createHttpBridgeClient({ projectPath: tmpProject() });
+        const res = await client.call("script.create", { path: "Assets/Probe.cs" });
+        if (!res.ok) expect(res.error.code).toBe("UNITY_NOT_CONNECTED");
+        expect(res.ok).toBe(false);
+        expect(await client.health!()).toBeNull();
+        expect(requests).not.toHaveBeenCalled();
+      } finally {
+        requests.mockRestore();
+      }
+    });
+
+    it("sends nothing to the Editor that has the port of our crashed one", async () => {
+      const other = await fakeEditor(tmpProject());
+      const project = tmpProject();
+      writeDiscovery(project, other.port, await exitedPid());
+      const client = createHttpBridgeClient({ projectPath: project });
+
+      const res = await client.call("script.create", { path: "Assets/Probe.cs" });
+      if (!res.ok) expect(res.error.code).toBe("UNITY_NOT_CONNECTED");
+      expect(res.ok).toBe(false);
+      expect(await client.health!()).toBeNull();
+      expect(other.commands).toEqual([]);
+    });
+
+    it("does not follow the discovery file of a copied Library folder", async () => {
+      const original = tmpProject();
+      const editor = await fakeEditor(original);
+      writeDiscovery(original, editor.port, process.pid);
+      const copy = tmpProject();
+      cpSync(path.join(original, "Library"), path.join(copy, "Library"), { recursive: true });
+
+      expect(readBridgeDiscovery(original)?.port).toBe(editor.port);
+      expect(readBridgeDiscovery(copy)).toBeNull();
+      const res = await createHttpBridgeClient({ projectPath: copy }).call("script.create");
+      if (!res.ok) expect(res.error.code).toBe("UNITY_NOT_CONNECTED");
+      expect(res.ok).toBe(false);
+      expect(editor.commands).toEqual([]);
+    });
+
+    it("waits for our Editor when another one took its port during a reload", async () => {
+      const project = tmpProject();
+      const other = await fakeEditor(tmpProject());
+      const ours = await fakeEditor(project);
+      writeDiscovery(project, other.port, process.pid);
+      const client = createHttpBridgeClient({ projectPath: project });
+
+      const refused = await client.call("edit.saveScene");
+      if (!refused.ok) {
+        expect(refused.error.code).toBe("PROJECT_IDENTITY_MISMATCH");
+        expect(refused.error.details).toEqual({ sent: false });
+      }
+      expect(refused.ok).toBe(false);
+
+      setTimeout(() => writeDiscovery(project, ours.port, process.pid), 100);
+      const env = await bridgeCall<{ from: string }>(client, "edit.saveScene");
+      expect(env.ok && env.data.from).toBe(project);
+      expect(ours.commands).toEqual(["edit.saveScene"]);
+      expect(other.commands).toEqual([]);
+    });
+
+    it("says which project answered when ours never comes back", async () => {
+      const elsewhere = tmpProject();
+      const other = await fakeEditor(elsewhere);
+      const project = tmpProject();
+      writeDiscovery(project, other.port, process.pid);
+      const client = createHttpBridgeClient({ projectPath: project });
+
+      const env = await bridgeCall(client, "edit.saveScene", {}, "normal", { reloadTimeoutMs: 200 });
+      if (!env.ok) {
+        expect(env.error.code).toBe("PROJECT_IDENTITY_MISMATCH");
+        expect(env.error.message).toContain(elsewhere);
+      }
+      expect(env.ok).toBe(false);
+      expect(other.commands).toEqual([]);
+    });
+  });
+
+  it("sends nothing to a program that does not name its project", async () => {
+    let calls = 0;
+    const server = http.createServer((req, res) => {
+      if (req.method === "POST") calls += 1;
+      res.end("{}");
+    });
+    editors.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const project = tmpProject();
+    writeDiscovery(project, (server.address() as { port: number }).port, process.pid);
+
+    const res = await createHttpBridgeClient({ projectPath: project }).call("edit.saveScene");
+    if (!res.ok) expect(res.error.code).toBe("UNITY_RELOADING");
+    expect(res.ok).toBe(false);
+    expect(calls).toBe(0);
+  });
+
+  it.skipIf(process.platform === "win32")("finds our Editor behind a symlink to the project", async () => {
+    const project = tmpProject();
+    const editor = await fakeEditor(project);
+    writeDiscovery(project, editor.port, process.pid);
+    const link = path.join(tmpProject(), "link");
+    symlinkSync(project, link);
+
+    const res = await createHttpBridgeClient({ projectPath: link }).call("edit.saveScene");
+    expect(res.ok).toBe(true);
+    expect(editor.commands).toEqual(["edit.saveScene"]);
+  });
+
+  it("waits out the instant in which Unity rewrites the discovery file", async () => {
+    const project = tmpProject();
+    const editor = await fakeEditor(project);
+    writeDiscovery(project, editor.port, process.pid);
+    writeFileSync(path.join(project, BRIDGE_DISCOVERY_REL), "");
+    setTimeout(() => writeDiscovery(project, editor.port, process.pid), 5);
+
+    const res = await createHttpBridgeClient({ projectPath: project }).call("edit.saveScene");
+    expect(res.ok).toBe(true);
   });
 
   it("stays MCP-SDK-free: package depends only on @uvibe/core", () => {

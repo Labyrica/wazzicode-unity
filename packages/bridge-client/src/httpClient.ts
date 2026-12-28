@@ -1,14 +1,16 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import {
   BridgeDiscovery,
   BridgeHealth,
   BridgeMethod,
+  BridgeRequest,
   BridgeResponse,
+  BridgeResponseErr,
   BRIDGE_DISCOVERY_REL,
   DEFAULT_BRIDGE_HOST,
-  DEFAULT_BRIDGE_PORT,
+  ErrorCode,
   makeBridgeRequest,
 } from "@uvibe/core";
 
@@ -20,8 +22,8 @@ export interface BridgeClient {
   isConnected(): Promise<boolean>;
   /**
    * GET /health — answered by the bridge off Unity's main thread, so it works even while the
-   * editor loop is frozen. Returns null when the bridge is unreachable. Optional so simple
-   * test doubles don't have to implement it.
+   * editor loop is frozen. Returns null when no Editor answers for this project. Optional so
+   * simple test doubles don't have to implement it.
    */
   health?(): Promise<BridgeHealth | null>;
 }
@@ -81,13 +83,44 @@ const METHOD_TIMEOUT_MS: Record<string, number> = {
 
 const DEFAULT_TIMEOUT_MS = 20_000;
 
-const RELOAD_SAFE_EMPTY_RESPONSE_METHODS = new Set<string>([
+/**
+ * What can simply run again when a reload swallows the answer: it only reads, or ends in the same
+ * state. Every other call may have been applied, and would be applied twice.
+ */
+const RELOAD_SAFE_METHODS = new Set<string>([
   "playmode.enter",
   "playmode.exit",
   "playmode.await",
   "compile.await",
   "test.await",
   "asset.refresh",
+  "system.health",
+  "system.summary",
+  "build.getSettings",
+  "scene.getOpenScenes",
+  "scene.getHierarchy",
+  "selection.inspect",
+  "console.getLogs",
+  "compile.status",
+  "test.status",
+  "playmode.status",
+  "perf.sample",
+  "runtime.findObjects",
+  "runtime.inspect",
+  "animator.getState",
+  "asset.findMissingScripts",
+  "asset.findMissingReferences",
+  "asset.findReferences",
+  "asset.findDependencies",
+  "script.read",
+  "script.getSha",
+  "script.findInFile",
+  "reflect.query",
+  "package.list",
+  "screenshot.gameView",
+  "screenshot.sceneView",
+  "screenshot.selected",
+  "screenshot.editorWindow",
 ]);
 
 export function timeoutForMethod(method: string): number {
@@ -97,12 +130,15 @@ export function timeoutForMethod(method: string): number {
 /**
  * Read the bridge discovery file Unity writes at Library/UnityVibeOS/bridge.json.
  * Returns null when the file is missing or unparseable (Unity bridge never started here,
- * or the path is not a project root).
+ * or the path is not a project root), and when it came along in a copied Library folder: then
+ * it leads to the Editor of the original project.
  */
 export function readBridgeDiscovery(projectPath: string): BridgeDiscovery | null {
   try {
     const raw = readFileSync(path.join(projectPath, BRIDGE_DISCOVERY_REL), "utf8");
     const d = JSON.parse(raw) as Partial<BridgeDiscovery>;
+    // A path that does not exist here can still be ours, as Unity sees it from outside WSL.
+    if (d.projectPath && existsSync(d.projectPath) && !samePath(d.projectPath, projectPath)) return null;
     if (typeof d.port === "number" && d.port > 0) {
       return {
         port: d.port,
@@ -120,6 +156,14 @@ export function readBridgeDiscovery(projectPath: string): BridgeDiscovery | null
   return null;
 }
 
+interface Target {
+  host: string;
+  port: number;
+  expectProject?: string;
+  unityPid?: number;
+  bridgeKnown: boolean;
+}
+
 export function createHttpBridgeClient(opts: HttpBridgeOptions = {}): BridgeClient {
   const explicitPort = opts.port;
   const projectPath = opts.projectPath;
@@ -134,23 +178,21 @@ export function createHttpBridgeClient(opts: HttpBridgeOptions = {}): BridgeClie
   // Deliberately synchronous read: the discovery file is <300 bytes on a local disk, read at
   // most once per second thanks to this cache, and the call path immediately performs local
   // HTTP anyway. Making it async would restructure target()/call() for no measurable gain.
-  let cached: { at: number; disco: BridgeDiscovery | null } | null = null;
+  let cached: { at: number; disco: BridgeDiscovery } | null = null;
   function discovery(): BridgeDiscovery | null {
     if (explicitPort !== undefined || !projectPath) return null;
     const now = Date.now();
     if (cached && now - cached.at < 1000) return cached.disco;
     const disco = readBridgeDiscovery(projectPath);
-    cached = { at: now, disco };
+    cached = disco && { at: now, disco };
     return disco;
   }
 
-  function target(): {
-    host: string;
-    port: number;
-    expectProject?: string;
-    unityPid?: number;
-    bridgeKnown: boolean;
-  } {
+  /**
+   * Null when no Editor has announced itself for this project. The default port is no substitute:
+   * whoever answers there has another project open.
+   */
+  function target(): Target | null {
     const disco = discovery();
     if (explicitPort !== undefined) {
       return { host: opts.host ?? DEFAULT_BRIDGE_HOST, port: explicitPort, bridgeKnown: false };
@@ -164,16 +206,49 @@ export function createHttpBridgeClient(opts: HttpBridgeOptions = {}): BridgeClie
         bridgeKnown: true,
       };
     }
-    return { host: opts.host ?? DEFAULT_BRIDGE_HOST, port: opts.port ?? DEFAULT_BRIDGE_PORT, bridgeKnown: false };
+    return null;
   }
 
-  function call<T>(
+  async function call<T>(
     method: BridgeMethod,
     params: Record<string, unknown> = {}
   ): Promise<BridgeResponse<T>> {
     const body = makeBridgeRequest(method, params);
+    // Unity rewrites the discovery file after each reload; a read in that instant finds it empty.
+    const t = target() ?? (await pause(50), target());
+    if (!t) {
+      return failure(
+        body.id,
+        "UNITY_NOT_CONNECTED",
+        "No Unity Editor with the UnityVibeOS package is running for this project."
+      );
+    }
+    return (await refusal(t, body)) ?? send<T>(t, body);
+  }
+
+  /**
+   * Why `t` must not get this call; null when its Editor says that it has our project open. A port
+   * can pass to another Editor when ours crashes, or when both reload at the same time. The guard
+   * on the response is too late for that: by then a write has been done in the wrong project.
+   */
+  async function refusal(t: Target, body: BridgeRequest): Promise<BridgeResponseErr | null> {
+    if (!t.expectProject) return null;
+    const actual = (await fetchHealth(t))?.projectPath;
+    if (actual && samePath(actual, t.expectProject)) return null;
+    if (!actual || (t.unityPid !== undefined && processHasExited(t.unityPid))) {
+      return transportFailure(t, body, "Unity does not answer on its port.", false);
+    }
+    return failure(
+      body.id,
+      "PROJECT_IDENTITY_MISMATCH",
+      `Connected Unity is '${actual}' but expected '${t.expectProject}'. Nothing was sent to it.`,
+      { sent: false }
+    );
+  }
+
+  function send<T>(t: Target, body: BridgeRequest): Promise<BridgeResponse<T>> {
+    const { method } = body;
     const payload = JSON.stringify(body);
-    const t = target();
     const timeoutMs = forcedTimeoutMs ?? timeoutForMethod(method);
 
     return new Promise<BridgeResponse<T>>((resolve) => {
@@ -184,28 +259,27 @@ export function createHttpBridgeClient(opts: HttpBridgeOptions = {}): BridgeClie
         settled = true;
         resolve(r);
       };
-      const finishTransportFailure = (message: string) => {
-        const classify = () => {
-          const editorExited = t.unityPid !== undefined && processHasExited(t.unityPid);
-          const code = t.bridgeKnown && !editorExited ? "UNITY_RELOADING" : "UNITY_NOT_CONNECTED";
-          finish({
-            id: body.id,
-            ok: false,
-            result: null,
-            error: {
-              code,
-              message: editorExited
-                ? `Unity Editor process ${t.unityPid} exited while handling '${method}'.`
-                : message,
-              ...(editorExited
-                ? { details: { editorExited: true, unityPid: t.unityPid, method } }
-                : {}),
-            },
-            meta: {},
-          });
-        };
-        if (t.unityPid !== undefined) setTimeout(classify, 100);
-        else classify();
+      const finishTransportFailure = (message: string) =>
+        void transportFailure(t, body, message, true).then(finish);
+      const finishError = (e: NodeJS.ErrnoException) => {
+        if (timedOut) {
+          finish(failure(body.id, "BRIDGE_TIMEOUT", `Bridge call timed out after ${timeoutMs}ms.`));
+          return;
+        }
+        finishTransportFailure(e?.message ?? "Bridge call failed.");
+      };
+      const finishLostAnswer = (e: Error) => {
+        if (timedOut || RELOAD_SAFE_METHODS.has(method)) {
+          finishError(e);
+          return;
+        }
+        finish(
+          failure(
+            body.id,
+            "MALFORMED_BRIDGE_RESPONSE",
+            `Unity went away before its answer to '${method}' was out. The call may have run; check its effect before you repeat it.`
+          )
+        );
       };
 
       const req = http.request(
@@ -225,6 +299,8 @@ export function createHttpBridgeClient(opts: HttpBridgeOptions = {}): BridgeClie
         (res) => {
           const chunks: Buffer[] = [];
           res.on("data", (c: Buffer) => chunks.push(c));
+          // An answer that breaks off never gets to "end".
+          res.on("error", finishLostAnswer);
           res.on("end", () => {
             const text = Buffer.concat(chunks).toString("utf8");
             const status = res.statusCode ?? 0;
@@ -232,18 +308,18 @@ export function createHttpBridgeClient(opts: HttpBridgeOptions = {}): BridgeClie
             try {
               parsed = JSON.parse(text) as unknown;
             } catch {
+              // Not our JSON, so Unity's HttpListener refused the call itself, which it does while it
+              // stops for a reload. The call never ran.
+              if (t.bridgeKnown && status === 400) {
+                finishTransportFailure(`Unity began to reload before it got '${method}'.`);
+                return;
+              }
               if (status < 200 || status >= 300) {
                 finish(httpStatusError(body.id, status, text));
                 return;
               }
-              if (
-                text.length === 0 &&
-                t.bridgeKnown &&
-                RELOAD_SAFE_EMPTY_RESPONSE_METHODS.has(method)
-              ) {
-                finishTransportFailure(
-                  `Bridge response ended while Unity reloaded during '${method}'.`
-                );
+              if (t.bridgeKnown && text.length === 0) {
+                finishLostAnswer(new Error(`Bridge response ended while Unity reloaded during '${method}'.`));
                 return;
               }
               finish({
@@ -297,21 +373,7 @@ export function createHttpBridgeClient(opts: HttpBridgeOptions = {}): BridgeClie
         req.destroy();
       });
 
-      req.on("error", (e: NodeJS.ErrnoException) => {
-        if (timedOut) {
-          finish({
-            id: body.id,
-            ok: false,
-            result: null,
-            error: { code: "BRIDGE_TIMEOUT", message: `Bridge call timed out after ${timeoutMs}ms.` },
-            meta: {},
-          });
-          return;
-        }
-        // On a native abort the socket closes just before the OS reaps Unity. Give that transition
-        // a short grace window; a domain reload keeps the same PID alive and remains retryable.
-        finishTransportFailure(e?.message ?? "Bridge call failed.");
-      });
+      req.on("error", finishError);
 
       req.write(payload);
       req.end();
@@ -323,14 +385,21 @@ export function createHttpBridgeClient(opts: HttpBridgeOptions = {}): BridgeClie
     return res.ok;
   }
 
-  function health(): Promise<BridgeHealth | null> {
+  async function health(): Promise<BridgeHealth | null> {
     const t = target();
+    const answer = t && (await fetchHealth(t));
+    if (!t?.expectProject || !answer) return answer;
+    return answer.projectPath && samePath(answer.projectPath, t.expectProject) ? answer : null;
+  }
+
+  function fetchHealth(t: Target): Promise<BridgeHealth | null> {
     return new Promise((resolve) => {
       const req = http.request(
         { host: t.host, port: t.port, path: "/health", method: "GET", agent, timeout: 2_000 },
         (res) => {
           const chunks: Buffer[] = [];
           res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("error", () => resolve(null));
           res.on("end", () => {
             try {
               resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")) as BridgeHealth);
@@ -359,9 +428,49 @@ function processHasExited(pid: number): boolean {
   }
 }
 
+/** Unity can name our folder by another path than we do: past a symlink, or in another case. */
 function samePath(a: string, b: string): boolean {
   const norm = (s: string) => path.resolve(s).replace(/[\\/]+$/, "").toLowerCase();
-  return norm(a) === norm(b);
+  if (norm(a) === norm(b)) return true;
+  try {
+    return norm(realpathSync.native(a)) === norm(realpathSync.native(b));
+  } catch {
+    return false;
+  }
+}
+
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function failure(
+  id: string,
+  code: ErrorCode,
+  message: string,
+  details?: Record<string, unknown>
+): BridgeResponseErr {
+  return { id, ok: false, result: null, error: { code, message, ...(details ? { details } : {}) }, meta: {} };
+}
+
+/** The bridge is gone: with a live Unity process that is a reload, which ends by itself. */
+async function transportFailure(
+  t: Target,
+  body: BridgeRequest,
+  message: string,
+  sent: boolean
+): Promise<BridgeResponseErr> {
+  if (t.unityPid !== undefined) {
+    // On a native abort the socket closes just before the OS reaps Unity. Give that transition
+    // a short grace window; a domain reload keeps the same PID alive and remains retryable.
+    if (!processHasExited(t.unityPid)) await pause(100);
+    if (processHasExited(t.unityPid)) {
+      return failure(
+        body.id,
+        "UNITY_NOT_CONNECTED",
+        `Unity Editor process ${t.unityPid} exited ${sent ? "while handling" : "before it got"} '${body.method}'.`,
+        { editorExited: true, unityPid: t.unityPid, method: body.method }
+      );
+    }
+  }
+  return failure(body.id, t.bridgeKnown ? "UNITY_RELOADING" : "UNITY_NOT_CONNECTED", message);
 }
 
 function isBridgeResponse<T>(value: unknown): value is BridgeResponse<T> {

@@ -131,7 +131,7 @@ export async function collectDoctorReport(
   const bridgePort = disco?.port ?? DEFAULT_BRIDGE_PORT;
   const bridge = opts.mock
     ? { reachable: false, error: "mock mode (real bridge probe skipped)" }
-    : await probeBridge(projectPath, disco !== null);
+    : await probeBridge(projectPath);
   const git = await probeGit(projectPath);
   const ageMs = await brainAgeMs(projectPath);
   // Cheap (~30ms, cached): CLI presence + installed editors are read from the Hub's own metadata,
@@ -243,11 +243,10 @@ export function formatDoctorReport(r: DoctorReport): string {
 }
 
 async function probeBridge(
-  projectPath: string,
-  clientGuardsIdentity: boolean
+  projectPath: string
 ): Promise<Omit<DoctorReport["bridge"], "host" | "port">> {
-  // The client resolves the real port from bridge.json (falling back to the default),
-  // and rejects an Editor running a different project (PROJECT_IDENTITY_MISMATCH).
+  // The client resolves the real port from bridge.json and rejects an Editor running a
+  // different project (PROJECT_IDENTITY_MISMATCH).
   const client = createHttpBridgeClient({ projectPath, timeoutMs: 1500 });
   const res = await client.call("system.health");
   // GET /health is served off Unity's main thread, so it answers even when the editor loop is
@@ -264,21 +263,6 @@ async function probeBridge(
       }
     : {};
 
-  // The client's own identity guard only fires once bridge.json exists, because that file
-  // is what tells it which project to expect. With no discovery file it falls back to the
-  // default port — where a *different* project's Editor may be listening, and it answers
-  // happily. Compare what answered against what we asked about, the way the runtime path
-  // does (unity_diagnose_connection), so doctor can't tick a bridge that isn't ours.
-  if (!clientGuardsIdentity) {
-    const answeredFor = res.meta?.projectPath ?? health?.projectPath;
-    if (answeredFor && !samePath(answeredFor, projectPath)) {
-      return {
-        reachable: false,
-        error: `PROJECT_IDENTITY_MISMATCH: Connected Unity is '${answeredFor}' but expected '${projectPath}'.`,
-      };
-    }
-  }
-
   if (res.ok) return { reachable: true, ...liveness };
   if (health && res.error.code === "BRIDGE_TIMEOUT") {
     // Socket answers but the RPC timed out — the Editor main thread is wedged, not absent.
@@ -286,11 +270,6 @@ async function probeBridge(
     return { reachable: true, error: `${res.error.code}: ${res.error.message}`, ...liveness };
   }
   return { reachable: false, error: `${res.error.code}: ${res.error.message}` };
-}
-
-function samePath(a: string, b: string): boolean {
-  const normalize = (value: string) => path.resolve(value).replace(/[\\/]+$/, "").toLowerCase();
-  return normalize(a) === normalize(b);
 }
 
 async function probeGit(cwd: string): Promise<DoctorReport["git"]> {

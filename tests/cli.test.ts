@@ -118,42 +118,18 @@ describe("cli/doctor", () => {
     }
   });
 
-  // Without a discovery file the client has nothing to compare against, so it
-  // probes the default port and the *other* project's Editor answers happily.
-  // Doctor has to catch that itself or it ticks a bridge that isn't ours.
-  it("rejects a foreign Editor on the default port when no bridge.json exists", async (ctx) => {
-    const http = await import("node:http");
-    const { DEFAULT_BRIDGE_PORT } = await import("@uvibe/core");
+  it("asks no other Editor when no bridge.json exists", async () => {
+    const http = (await import("node:http")).default;
     const project = await fs.mkdtemp(path.join(os.tmpdir(), "uvibe-doctor-nodisco-"));
-    const server = http.createServer((_req, res) => {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          id: "doctor",
-          ok: true,
-          result: { status: "ok" },
-          error: null,
-          meta: { unityVersion: "6000.0.0f1", projectPath: "/some/other/project", durationMs: 1 },
-        })
-      );
-    });
-    const bound = await new Promise<boolean>((resolve) => {
-      server.once("error", () => resolve(false));
-      server.listen(DEFAULT_BRIDGE_PORT, "127.0.0.1", () => resolve(true));
-    });
-    if (!bound) {
-      await fs.rm(project, { recursive: true, force: true });
-      // Something else (a real Unity Editor, a parallel run) owns the port.
-      ctx.skip();
-      return;
-    }
+    const requests = vi.spyOn(http, "request");
     try {
       const r = await runDoctor({ project, mock: false, json: true });
       const obj = JSON.parse(r.stdout!);
       expect(obj.bridge.reachable).toBe(false);
-      expect(String(obj.bridge.error)).toContain("PROJECT_IDENTITY_MISMATCH");
+      expect(String(obj.bridge.error)).toContain("UNITY_NOT_CONNECTED");
+      expect(requests).not.toHaveBeenCalled();
     } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      requests.mockRestore();
       await fs.rm(project, { recursive: true, force: true });
     }
   });
@@ -169,6 +145,11 @@ async function startFakeBridge(answerAs: (projectDir: string) => string) {
   const { BRIDGE_DISCOVERY_REL } = await import("@uvibe/core");
   const project = await fs.mkdtemp(path.join(os.tmpdir(), "uvibe-doctor-bridge-"));
   const server = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    if (req.url === "/health") {
+      res.end(JSON.stringify({ status: "ok", projectPath: answerAs(project) }));
+      return;
+    }
     const body = JSON.stringify({
       id: "doctor",
       ok: true,
@@ -176,7 +157,6 @@ async function startFakeBridge(answerAs: (projectDir: string) => string) {
       error: null,
       meta: { unityVersion: "6000.0.0f1", projectPath: answerAs(project), durationMs: 1 },
     });
-    res.writeHead(200, { "content-type": "application/json" });
     res.end(body);
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));

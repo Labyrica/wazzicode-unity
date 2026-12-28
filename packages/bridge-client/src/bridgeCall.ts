@@ -2,6 +2,7 @@ import {
   BridgeHealth,
   BridgeMethod,
   BridgeResponse,
+  BridgeResponseErr,
   EDITOR_STALL_THRESHOLD_MS,
   ErrorCode,
   isErrorCode,
@@ -72,7 +73,7 @@ export async function bridgeCall<T>(
     const timedCall = await timed(() => bridge.call<T>(method, params));
     result = timedCall.result;
     durationMs += timedCall.durationMs;
-    if (result.ok || result.error.code !== "UNITY_RELOADING" || Date.now() >= reloadDeadline) break;
+    if (result.ok || !comesBack(result.error) || Date.now() >= reloadDeadline) break;
     const remainingReloadMs = reloadDeadline - Date.now();
     await new Promise((r) => setTimeout(r, Math.min(retryMs, remainingReloadMs)));
     if (Date.now() >= reloadDeadline) break;
@@ -98,6 +99,15 @@ export async function bridgeCall<T>(
     unityVersion: result.meta?.unityVersion,
     projectPath: result.meta?.projectPath,
   });
+}
+
+/**
+ * Our Editor reloads its scripts. Another one can get its port meanwhile, but it got nothing from
+ * us, and ours announces a new port as soon as it is back.
+ */
+function comesBack(error: BridgeResponseErr["error"]): boolean {
+  if (error.code === "UNITY_RELOADING") return true;
+  return error.code === "PROJECT_IDENTITY_MISMATCH" && error.details?.sent === false;
 }
 
 /**

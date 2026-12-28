@@ -128,7 +128,7 @@ function renderAgentBlock(projectPath: string, begin: string, end: string): stri
     "",
     "### Bridge",
     "",
-    "Unity bridge runs at `127.0.0.1:38578`. It auto-starts when the Unity Editor is open with the `com.uvibe.os` package installed.",
+    "The Unity bridge auto-starts when the Unity Editor is open with the `com.uvibe.os` package installed. Its port is in `Library/UnityVibeOS/bridge.json`; with several Editors open, the default port 38578 can belong to another project.",
     "",
     // Worded so the old instruction ("ask the user to open Unity") survives nowhere in the block:
     // a stale copy of that sentence is exactly what kept agents stopping instead of launching.

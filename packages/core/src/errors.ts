@@ -96,7 +96,7 @@ const ERROR_META: Record<ErrorCode, ErrorMeta> = {
   PROJECT_IDENTITY_MISMATCH: {
     recoverable: true,
     suggestedAction:
-      "The Unity Editor that answered is for a different project than the one Claude is working in. Open the correct project, or set bridgePort in .unity-vibe/config.json to target the right Editor instance.",
+      "The Unity Editor that answered has a different project open than the one Claude is working in. Open this project in Unity (`unity_launch_editor` does it), then retry.",
     defaultMessage: "Connected Unity Editor is for a different project.",
   },
   FEATURE_UNAVAILABLE: {
