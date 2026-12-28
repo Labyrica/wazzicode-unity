@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.8.1 — 2026-12-28
+
+- Version only: no C# changes. Tracks the server release that never sends a call to another project's
+  Editor. Up to 0.8.0, a session in a project that was not open in Unity used the Editor on the default
+  port, whichever project that had open, and edited it.
+
 ## 0.8.0 — 2026-12-28
 
 - Every edit is one Undo step of its own, and an edit that fails is rolled back. Edits that Unity
